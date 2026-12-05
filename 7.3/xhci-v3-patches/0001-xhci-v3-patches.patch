@@ -1,0 +1,3875 @@
+From 6895dbdc19d927a2872bd4f111e1911874d5dce4 Mon Sep 17 00:00:00 2001
+From: Yiyu Zhou <yiyu@yiyuzhou.io>
+Date: Thu, 29 Oct 2026 22:43:24 +0200
+Subject: xhci: give back TDs and clean up ep0 after disconnect
+
+Fix a regression in v7.3 introduced by the commits in the Fixes tags.
+Those patches avoid endpoint recovery and rapid state changes after
+the root port link is lost.
+
+This caused a regression in device enumeration.
+
+It turns out that a subset of USB HID devices briefly disconnect during
+enumeration. USB core manages to resuscitate these devices without
+reallocating them, and thus continue using the same udev, xhci vdev and
+default control endpoint (ep0) of the device.
+xhci didn't give back or clean up halted TDs behind disconnected ports
+as it assumed that the disconnect cancels all URBs, and drops and frees
+all endpoints.
+
+This is not the case, so cancel and give back TDs on halted endpoint
+behind disconnected ports, make sure ep0 is cleared and in a proper state
+to continue working even after a link error or disconnect is detected.
+Also prevent new URBs until device is reset.
+
+One issue related to the TDs not being given back was seen on a PFU
+HHKB Professional HYBRID Type-S keyboard (04fe:0021).
+It drops off the bus about 300 ms after its first enumeration, while
+usbhid is still probing its third interface. The probe runs in hub_wq,
+so the disconnect is not handled until the probe returns.
+On a root port the HID descriptor request and its four retries in
+hid_get_class_descriptor() each wait for the full 5 second
+USB_CTRL_GET_TIMEOUT:
+
+  [57685.006036] usb 3-2: new full-speed USB device number 24 using xhci_hcd
+  ...
+  [57685.291304] hid-generic 0003:04FE:0021.0017: input,hidraw1: USB HID v1.11 Keyboard [PFU Limited HHKB-Hybrid] on usb-0000:00:14.0-2/input1
+  [57711.221083] usbhid 3-2:1.2: can't add hid device: -110
+  [57711.221613] usbhid 3-2:1.2: probe with driver usbhid failed with error -110
+  [57711.221842] usb 3-2: USB disconnect, device number 24
+
+[mn: merge EP_DROP_PENDING and link_inactive checks in xhci_urb_enqueue(),
+ return TDs and clean up ep0 on disconnect, rewrite commit message]
+
+Fixes: 042aad8d0db6 ("xhci: prevent endpoint recovery after roothub disconnect")
+Fixes: 7e0ef4332ed9 ("xhci: avoid xHC endpoint changes after disconnect or link error.")
+Cc: stable <stable@kernel.org>
+Closes: https://lore.kernel.org/all/20261010071811.20483-1-yiyu@yiyuzhou.io/
+Closes: https://lore.kernel.org/linux-usb/4MjB9K-2SoiA85WbI9iEig@dsine.de/
+Tested-by: Yiyu Zhou <yiyu@yiyuzhou.io>
+Tested-by: Dennis Wissel <dennis@dsine.de>
+Signed-off-by: Yiyu Zhou <yiyu@yiyuzhou.io>
+Co-developed-by: Mathias Nyman <mathias.nyman@linux.intel.com>
+Signed-off-by: Mathias Nyman <mathias.nyman@linux.intel.com>
+Link: https://patch.msgid.link/20261029204324.658845-2-mathias.nyman@linux.intel.com
+Signed-off-by: Greg Kroah-Hartman <gregkh@linuxfoundation.org>
+---
+ drivers/usb/host/xhci-ring.c | 73 +++++++++++++++++++++++++++++++++++++-------
+ drivers/usb/host/xhci.c      | 13 ++++----
+ 2 files changed, 69 insertions(+), 17 deletions(-)
+
+diff --git a/drivers/usb/host/xhci-ring.c b/drivers/usb/host/xhci-ring.c
+index c23434001e9cb..a1fa188680f58 100644
+--- a/drivers/usb/host/xhci-ring.c
++++ b/drivers/usb/host/xhci-ring.c
+@@ -65,6 +65,7 @@
+ static int queue_command(struct xhci_hcd *xhci, struct xhci_command *cmd,
+ 			 u32 field1, u32 field2,
+ 			 u32 field3, u32 field4, bool command_must_succeed);
++static void xhci_kill_endpoint_urbs(struct xhci_hcd *xhci, int slot_id, int ep_index);
+ 
+ /*
+  * Returns zero if the TRB isn't in this segment, otherwise it returns the DMA
+@@ -962,6 +963,24 @@ static void xhci_giveback_invalidated_tds(struct xhci_hcd *xhci, struct xhci_vir
+ 	}
+ }
+ 
++static void xhci_cancel_ring_tds(struct xhci_hcd *xhci, struct xhci_virt_ep *ep,
++				 struct xhci_ring *ring, int td_status)
++{
++	struct xhci_td *tmp_td;
++	struct xhci_td *td;
++
++	/* Add all TDs on ring to cancelled td list */
++	list_for_each_entry_safe(td, tmp_td, &ring->td_list, td_list) {
++		if (list_empty(&td->cancelled_td_list)) {
++			list_add_tail(&td->cancelled_td_list,
++				      &ep->cancelled_td_list);
++			td->cancel_status = TD_DIRTY;
++			if (!td->status)
++				td->status = td_status;
++		}
++	}
++}
++
+ static int xhci_reset_halted_ep(struct xhci_hcd *xhci, unsigned int slot_id,
+ 				unsigned int ep_index, enum xhci_ep_reset_type reset_type)
+ {
+@@ -993,25 +1012,53 @@ static int xhci_handle_halted_endpoint(struct xhci_hcd *xhci,
+ {
+ 	struct xhci_port *rhub_port = ep->vdev->rhub_port;
+ 	unsigned int slot_id = ep->vdev->slot_id;
++	bool disconnected = false;
++	struct xhci_ring *ring;
+ 	int err;
+ 
+-	/*
+-	 * Avoid resetting endpoint if link is inactive or device disonnected.
+-	 * Can cause host hang.
+-	 * Device will be reset to recover an inactive link, so don't do anything
+-	 */
++	/* link is inactive or device disconnected */
+ 	if (rhub_port->link_inactive || !rhub_port->connected) {
+ 		ep->ep_state |= EP_DROP_PENDING;
+-		return -ENODEV;
++		disconnected = true;
++		if (!td && ep->ep_index != 0) {
++			xhci_kill_endpoint_urbs(xhci, slot_id, ep->ep_index);
++			return -ENODEV;
++		}
+ 	}
+ 
+-	/* add td to cancelled list and let reset ep handler take care of it */
+-	if (reset_type == EP_HARD_RESET) {
+-		ep->ep_state |= EP_HARD_CLEAR_TOGGLE;
++	/* Add halted td to cancelled list and let reset ep handler take care of it */
++	if (reset_type == EP_HARD_RESET || disconnected) {
+ 		if (td && list_empty(&td->cancelled_td_list)) {
+ 			list_add_tail(&td->cancelled_td_list, &ep->cancelled_td_list);
+ 			td->cancel_status = TD_HALTED;
++			if (disconnected && !td->status)
++				td->status = -EPROTO;
++		}
++	}
++
++	/*
++	 * Avoid resetting non-ep0 endpoints if link is inactive or device
++	 * disconnected. Can cause host hang.
++	 * Endpoints other than ep0 won't restart before the device is reset or
++	 * the endpoint is dropped, so cancel all TDs, and give back non-ep0 TDs
++	 * now instead of letting them time out. Ep0 can survive a short device
++	 * disconnect during enumeration so reset ep0 normally and clean it up.
++	 */
++	if (disconnected) {
++		ring = td ? xhci_urb_to_transfer_ring(xhci, td->urb) : ep->ring;
++		xhci_cancel_ring_tds(xhci, ep, ring, -ESHUTDOWN);
++		if (ep->ep_index != 0) {
++			xhci_dbg(xhci, "Not resetting ep %u slot %u after disconnect\n",
++				 ep->ep_index, slot_id);
++
++			xhci_process_cancelled_tds(xhci, ep);
++			xhci_kill_endpoint_urbs(xhci, slot_id, ep->ep_index);
++			return -ENODEV;
+ 		}
++		/* hard-reset a halted disconnected ep0 */
++		xhci_dbg(xhci, "Reset and clean up ep0 slot %u after disconnect\n",
++			 slot_id);
++		reset_type = EP_HARD_RESET;
+ 	}
+ 
+ 	if (ep->ep_state & EP_HALTED) {
+@@ -1020,6 +1067,9 @@ static int xhci_handle_halted_endpoint(struct xhci_hcd *xhci,
+ 		return 0;
+ 	}
+ 
++	if (reset_type == EP_HARD_RESET)
++		ep->ep_state |= EP_HARD_CLEAR_TOGGLE;
++
+ 	err = xhci_reset_halted_ep(xhci, slot_id, ep->ep_index, reset_type);
+ 	if (err)
+ 		return err;
+@@ -1070,8 +1120,9 @@ static int xhci_invalidate_cancelled_tds(struct xhci_hcd *xhci, struct xhci_virt
+ 			continue;
+ 		}
+ 
+-		/* device disconnected or link error, ep will be dropped */
+-		if (ep->ep_state & EP_DROP_PENDING) {
++		/* device disconnected or link error, non-ep0 endpoints will be dropped */
++		if (ep->ep_state & EP_DROP_PENDING && ep->ep_index != 0) {
++			td_to_noop(xhci, ep, td, false);
+ 			td->cancel_status = TD_CLEARED;
+ 			continue;
+ 		}
+diff --git a/drivers/usb/host/xhci.c b/drivers/usb/host/xhci.c
+index 30ac1bc4559b7..b50a582be1fbf 100644
+--- a/drivers/usb/host/xhci.c
++++ b/drivers/usb/host/xhci.c
+@@ -1665,12 +1665,6 @@ static int xhci_urb_enqueue(struct usb_hcd *hcd, struct urb *urb, gfp_t mem_flag
+ 		goto free_priv;
+ 	}
+ 
+-	if (xhci->devs[slot_id]->rhub_port->link_inactive) {
+-		xhci_dbg(xhci, "Can't queue urb, port error, link inactive\n");
+-		ret = -ENODEV;
+-		goto free_priv;
+-	}
+-
+ 	if (xhci->xhc_state & XHCI_STATE_DYING) {
+ 		xhci_dbg(xhci, "Ep 0x%x: URB %p submitted for non-responsive xHCI host.\n",
+ 			 urb->ep->desc.bEndpointAddress, urb);
+@@ -1680,6 +1674,13 @@ static int xhci_urb_enqueue(struct usb_hcd *hcd, struct urb *urb, gfp_t mem_flag
+ 
+ 	ep_state = &xhci->devs[slot_id]->eps[ep_index].ep_state;
+ 
++	if (xhci->devs[slot_id]->rhub_port->link_inactive ||
++	    *ep_state & EP_DROP_PENDING) {
++		xhci_dbg(xhci, "Can't queue urb, port disconnect or link inactive\n");
++		ret = -ENODEV;
++		goto free_priv;
++	}
++
+ 	if (*ep_state & (EP_GETTING_STREAMS | EP_GETTING_NO_STREAMS)) {
+ 		xhci_warn(xhci, "WARN: Can't enqueue URB, ep in streams transition state %x\n",
+ 			  *ep_state);
+-- 
+cgit 1.3.1-korg
+
+From: YuanZhe Liu <25031212351@stu.xidian.edu.cn>
+To: Michal Pecio <michal.pecio@gmail.com>
+Cc: Mathias Nyman <mathias.nyman@intel.com>,
+	Greg Kroah-Hartman <gregkh@linuxfoundation.org>,
+	linux-usb@vger.kernel.org,
+	linux-kernel@vger.kernel.org,
+	stable@vger.kernel.org,
+	Bin Yu <byu@xidian.edu.cn>,
+	Cheng Wen <wencheng@xidian.edu.cn>
+Subject: [PATCH v5] usb: xhci: Fix use-after-free race in xhci_stop_device()
+Date: Wed,  4 Nov 2026 11:56:37 +0800
+
+A KASAN slab-use-after-free read was observed in xhci_stop_device():
+
+  BUG: KASAN: slab-use-after-free in xhci_stop_device.constprop.0.isra.0+0x395/0x430
+  drivers/usb/host/xhci-hub.c:479
+  Read of size 8 at addr ffff88804e85d2f0
+
+  Freed by task 585700:
+   kfree+0xf8/0x390 mm/slub.c:6566
+   xhci_free_virt_device+0x3f/0x50 drivers/usb/host/xhci-mem.c:881
+   xhci_free_dev+0x286/0x350 drivers/usb/host/xhci.c:4131
+   usb_disconnect+0x6b6/0x910 drivers/usb/core/hub.c:2391
+   ...
+   usbdev_ioctl+0x6f05/0x86d0 drivers/usb/core/devio.c:2826
+
+  Allocated by task 572283:
+   xhci_alloc_virt_device+0x171/0xb70 drivers/usb/host/xhci-mem.c:986
+   xhci_alloc_dev+0x475/0x840 drivers/usb/host/xhci.c:4271
+   usb_alloc_dev+0xe8/0xdc0 drivers/usb/core/usb.c:661
+   hub_event+0x1c82/0x4050 drivers/usb/core/hub.c:5953
+
+xhci_stop_device() reads xhci->devs[slot_id] without xhci->lock and
+keeps using the pointer across xhci_alloc_command(GFP_NOIO), which may
+sleep.  All callers drop xhci->lock before calling it.  Both sides of
+the race can come from userspace through usbfs: a hub class
+SET_FEATURE(PORT_SUSPEND) request to the root hub reaches
+xhci_stop_device() through xhci_hub_control(), while releasing the hub
+driver interface through USBDEVFS_IOCTL() quiesces the hub and
+disconnects the devices below it, ending in xhci_free_dev().  USB core
+does not serialize those two, and xhci_free_dev() frees virt_dev under
+xhci->lock, so the endpoint loop can dereference a freed device.
+
+commit 88716a93766b ("usb: xhci: Fix panic if disconnect") added a
+NULL check for this case, but that only helps when the device was
+already freed before the check; it does not close the window.
+
+Look up xhci->devs[slot_id] only after taking xhci->lock, and bail out
+if it is NULL or if the device is already being torn down.  The
+tracepoint reloads virt_dev->udev, so it moves under the lock and only
+runs while the device is still attached.
+
+xhci_free_dev() clears virt_dev->udev without xhci->lock, and only
+later detaches the device from xhci->devs[] in xhci_free_virt_device(),
+also under the lock.  Take xhci->lock when clearing ->udev so that
+xhci_stop_device() can rely on it while holding the same lock.
+xhci_free_virt_device() clears xhci->devs[slot_id] and frees the device
+under xhci->lock, so a device found there while holding the lock stays
+alive until xhci_stop_device() drops the lock, after which virt_dev is
+not used anymore.
+
+Fixes: be88fe4f4dda93e3 ("USB: xHCI: port power management implementation")
+Cc: stable@vger.kernel.org
+Co-developed-by: Bin Yu <byu@xidian.edu.cn>
+Signed-off-by: Bin Yu <byu@xidian.edu.cn>
+Co-developed-by: Cheng Wen <wencheng@xidian.edu.cn>
+Signed-off-by: Cheng Wen <wencheng@xidian.edu.cn>
+Signed-off-by: YuanZhe Liu <25031212351@stu.xidian.edu.cn>
+---
+Hi Michal,
+
+Thanks for looking at this.  Full answers below.  The code is unchanged
+since v3; the commit message now says how the two sides of the race
+reach each other, and v5 corrects one detail in it.
+
+> But is it not a bug in the first place that we are suspending a device
+> which is being deleted or deleting one which is being suspended?
+
+Yes, and that is exactly the interleaving.  What makes it possible is
+that the suspend side does not come from the USB core suspend path at
+all:
+
+  CPU0 (control request to the root hub)   CPU1 (disconnect_claim, hub)
+  --------------------------------------   ---------------------------
+  usbdev_ioctl(USBDEVFS_CONTROL)           usbdev_ioctl(USBDEVFS_IOCTL)
+   do_proc_control                          proc_ioctl
+    usbfs_start_wait_urb                     usb_driver_release_interface
+     usb_submit_urb                           usb_unbind_interface
+      rh_call_control                          hub_disconnect
+       xhci_hub_control                         hub_quiesce
+        SET_FEATURE(PORT_SUSPEND)                usb_disconnect(child)
+         xhci_stop_device(slot, 1)                hub_free_dev
+                                                   xhci_free_dev
+                                                    xhci_free_virt_device
+                                                     kfree(virt_dev)
+
+The port suspend is a hub class SET_FEATURE(PORT_SUSPEND) sent from
+userspace through usbfs, and the teardown is userspace releasing the
+hub driver interface, which quiesces the hub and disconnects every
+child under it.  Neither side takes a per-device reference, and the
+usbfs control request is not serialized against the hub driver being
+unbound.  That is also why xhci_bus_suspend() 100 ms after a disconnect
+looks fine: this is a different entry into xhci_stop_device().
+
+CLEAR_FEATURE(PORT_SUSPEND) is the resume direction: in
+xhci_hub_control() it ends in xhci_ring_device(), so it cannot produce
+this trace.
+
+> Would you mind revealing your secret sauce and posting complete stack
+> traces of how you got there, including xhci_stop_device()? What kernel
+> version was that? Those line numbers don't match current code.
+
+Fair question, and I should have been upfront about it in the commit
+message.  This was found by syzkaller running against the xHCI on QEMU,
+on 7.1.2; the patch itself is against 7.2.10, which is why the line
+numbers in the trace do not line up with current code.
+
+The report, trimmed to the stacks and the dmesg lines just above them:
+
+  xhci_hcd 0000:00:04.0: USB core suspending port 1-3 not in U0/U1/U2
+  usb usb2: usbfs: process 585700 (syz.6.213219) did not claim interface 0 before use
+  usb 1-1: USB disconnect, device number 108
+  BUG: KASAN: slab-use-after-free in xhci_stop_device.constprop.0.isra.0+0x395/0x430
+  Read of size 8 at addr ffff88804e85d2f0 by task syz.4.213206/585661
+
+Call Trace:
+ <TASK>
+ __dump_stack lib/dump_stack.c:94 [inline]
+ dump_stack_lvl+0xa7/0xd0 lib/dump_stack.c:120
+ print_address_description mm/kasan/report.c:378 [inline]
+ print_report+0xcb/0x5d0 mm/kasan/report.c:482
+ ? _raw_write_unlock_irq+0x60/0x60
+ ? xhci_stop_device.constprop.0.isra.0+0x395/0x430 drivers/usb/host/xhci-hub.c:479
+ kasan_report+0xaf/0xe0 mm/kasan/report.c:595
+ ? xhci_stop_device.constprop.0.isra.0+0x395/0x430 drivers/usb/host/xhci-hub.c:479
+ xhci_stop_device.constprop.0.isra.0+0x395/0x430 drivers/usb/host/xhci-hub.c:479
+ ? instrument_read_write include/linux/instrumented.h:55 [inline]
+ ? atomic_try_cmpxchg_acquire include/linux/atomic/atomic-instrumented.h:1301 [inline]
+ ? queued_spin_lock include/asm-generic/qspinlock.h:111 [inline]
+ ? do_raw_spin_lock include/linux/spinlock.h:187 [inline]
+ ? __raw_spin_lock_irqsave include/linux/spinlock_api_smp.h:133 [inline]
+ ? _raw_spin_lock_irqsave+0x72/0xb0 kernel/locking/spinlock.c:166
+ xhci_hub_control+0x1b6b/0x5590 drivers/usb/host/xhci-hub.c:1315
+ ? dma_coherent_ok+0xa2/0x280 kernel/dma/direct.c:77
+ ? xhci_set_link_state+0x30/0x30 drivers/usb/host/xhci-hub.c:805
+ ? unpoison_slab_object mm/kasan/common.c:336 [inline]
+ ? __kasan_slab_alloc+0x2c/0x60 mm/kasan/common.c:366
+ ? kasan_save_track+0x10/0x30 mm/kasan/common.c:78
+ rh_call_control drivers/usb/core/hcd.c:650 [inline]
+ rh_urb_enqueue drivers/usb/core/hcd.c:815 [inline]
+ usb_hcd_submit_urb+0x90d/0x1c20 drivers/usb/core/hcd.c:1536
+ usb_submit_urb+0x86c/0x1740 drivers/usb/core/urb.c:586
+ usbfs_start_wait_urb+0x10a/0x3a0 drivers/usb/core/devio.c:1149
+ ? kasan_unpoison+0x23/0x50 mm/kasan/shadow.c:178
+ ? usbfs_blocking_completion+0x40/0x40 drivers/usb/core/devio.c:1132
+ ? kasan_unpoison+0x23/0x50 mm/kasan/shadow.c:178
+ ? __mutex_unlock_slowpath.constprop.0+0x360/0x360
+ do_proc_control drivers/usb/core/devio.c:1249 [inline]
+ proc_control drivers/usb/core/devio.c:1280 [inline]
+ usbdev_do_ioctl drivers/usb/core/devio.c:2645 [inline]
+ usbdev_ioctl+0x33e1/0x86d0 drivers/usb/core/devio.c:2826
+ ? instrument_atomic_write include/linux/instrumented.h:97 [inline]
+ ? set_bit include/asm-generic/bitops/instrumented-atomic.h:28 [inline]
+ ? set_ti_thread_flag include/linux/thread_info.h:104 [inline]
+ ? __resched_curr+0x1e2/0x270 kernel/sched/core.c:1192
+ ? __css_rstat_updated+0x15e/0x470 kernel/cgroup/rstat.c:97
+ ? cpu_cgroup_cancel_attach+0x10/0x10 include/linux/workqueue.h:759
+ ? root_cgroup_cputime+0x3d0/0x3d0 include/linux/find.h:67
+ ? instrument_atomic_read include/linux/instrumented.h:82 [inline]
+ ? _test_bit include/asm-generic/bitops/instrumented-non-atomic.h:141 [inline]
+ ? test_ti_thread_flag include/linux/thread_info.h:133 [inline]
+ ? test_tsk_thread_flag include/linux/sched.h:2069 [inline]
+ ? test_tsk_need_resched include/linux/sched.h:2088 [inline]
+ ? wakeup_preempt+0x1cd/0x330 kernel/sched/core.c:2260
+ ? usbdev_mmap+0xa00/0xa00 drivers/usb/core/devio.c:286
+ ? update_load_avg+0x176/0x1880 kernel/sched/fair.c:4983
+ ? update_load_avg+0x176/0x1880 kernel/sched/fair.c:4983
+ ? set_next_entity+0x1db/0x630 kernel/sched/fair.c:5743
+ ? pick_next_task_fair+0x10da/0x2320 kernel/sched/fair.c:9283
+ ? futex_wake+0x1aa/0x500 kernel/futex/futex.h:240
+ ? futex_wake_mark+0x230/0x230 kernel/futex/waitwake.c:112
+ ? __fget_files+0x1a0/0x250 fs/file.c:1103
+ ? usbdev_mmap+0xa00/0xa00 drivers/usb/core/devio.c:286
+ vfs_ioctl fs/ioctl.c:51 [inline]
+ __do_sys_ioctl fs/ioctl.c:597 [inline]
+ __se_sys_ioctl fs/ioctl.c:583 [inline]
+ __x64_sys_ioctl+0x877/0x1640 fs/ioctl.c:583
+ ? ioctl_file_clone+0xf0/0xf0 fs/ioctl.c:238
+ ? io_schedule_timeout+0x150/0x150 kernel/sched/core.c:8079
+ ? do_sys_open fs/open.c:1370 [inline]
+ ? __do_sys_openat fs/open.c:1386 [inline]
+ ? __se_sys_openat fs/open.c:1381 [inline]
+ ? __x64_sys_openat+0x12c/0x1d0 fs/open.c:1381
+ ? __schedule_loop kernel/sched/core.c:7268 [inline]
+ ? schedule+0x7e/0x2f0 kernel/sched/core.c:7283
+ ? restore_fpregs_from_fpstate+0x7e/0x100 arch/x86/kernel/fpu/core.c:210
+ do_syscall_x64 arch/x86/entry/syscall_64.c:63 [inline]
+ do_syscall_64+0xad/0x480 arch/x86/entry/syscall_64.c:94
+ entry_SYSCALL_64_after_hwframe+0x4b/0x53
+
+Allocated by task 572283:
+ kasan_save_stack+0x20/0x40 mm/kasan/common.c:57
+ kasan_save_track+0x10/0x30 mm/kasan/common.c:78
+ poison_kmalloc_redzone mm/kasan/common.c:398 [inline]
+ __kasan_kmalloc+0x77/0x90 mm/kasan/common.c:415
+ kmalloc_noprof include/linux/slab.h:950 [inline]
+ kzalloc_noprof include/linux/slab.h:1188 [inline]
+ xhci_alloc_virt_device+0x171/0xb70 drivers/usb/host/xhci-mem.c:986
+ xhci_alloc_dev+0x475/0x840 drivers/usb/host/xhci.c:4271
+ usb_alloc_dev+0xe8/0xdc0 drivers/usb/core/usb.c:661
+ hub_port_connect drivers/usb/core/hub.c:5470 [inline]
+ hub_port_connect_change drivers/usb/core/hub.c:5707 [inline]
+ port_event drivers/usb/core/hub.c:5871 [inline]
+ hub_event+0x1c82/0x4050 drivers/usb/core/hub.c:5953
+ process_one_work+0x662/0xdb0 kernel/workqueue.c:3314
+ process_scheduled_works kernel/workqueue.c:3397 [inline]
+ worker_thread+0x58b/0xc70 kernel/workqueue.c:3478
+ kthread+0x394/0x4b0 kernel/kthread.c:436
+ ret_from_fork+0x37f/0x7b0 arch/x86/kernel/process.c:158
+ ret_from_fork_asm+0x11/0x20 arch/x86/entry/entry_64.S:245
+
+Freed by task 585700:
+ kasan_save_stack+0x20/0x40 mm/kasan/common.c:57
+ kasan_save_track+0x10/0x30 mm/kasan/common.c:78
+ kasan_save_free_info+0x37/0x50 mm/kasan/generic.c:584
+ poison_slab_object mm/kasan/common.c:253 [inline]
+ __kasan_slab_free+0x3b/0x60 mm/kasan/common.c:285
+ kasan_slab_free include/linux/kasan.h:235 [inline]
+ slab_free_hook mm/slub.c:2689 [inline]
+ slab_free mm/slub.c:6251 [inline]
+ kfree+0xf8/0x390 mm/slub.c:6566
+ xhci_free_virt_device+0x3f/0x50 drivers/usb/host/xhci-mem.c:881
+ xhci_free_dev+0x286/0x350 drivers/usb/host/xhci.c:4131
+ hub_free_dev drivers/usb/core/hub.c:2283 [inline]
+ usb_disconnect+0x6b6/0x910 drivers/usb/core/hub.c:2391
+ hub_quiesce+0x159/0x310 drivers/usb/core/hub.c:1405
+ hub_disconnect+0xd1/0x460 drivers/usb/core/hub.c:1811
+ usb_unbind_interface+0x188/0x770 drivers/usb/core/driver.c:458
+ device_remove drivers/base/dd.c:621 [inline]
+ device_remove+0x11f/0x170 drivers/base/dd.c:613
+ __device_release_driver drivers/base/dd.c:1352 [inline]
+ device_release_driver_internal+0x4b6/0x660 drivers/base/dd.c:1375
+ usb_driver_release_interface+0x105/0x180 drivers/usb/core/driver.c:640
+ proc_ioctl drivers/usb/core/devio.c:2359 [inline]
+ proc_ioctl_default drivers/usb/core/devio.c:2402 [inline]
+ usbdev_do_ioctl drivers/usb/core/devio.c:2766 [inline]
+ usbdev_ioctl+0x6f05/0x86d0 drivers/usb/core/devio.c:2826
+ vfs_ioctl fs/ioctl.c:51 [inline]
+ __do_sys_ioctl fs/ioctl.c:597 [inline]
+ __se_sys_ioctl fs/ioctl.c:583 [inline]
+ __x64_sys_ioctl+0x877/0x1640 fs/ioctl.c:583
+ do_syscall_x64 arch/x86/entry/syscall_64.c:63 [inline]
+ do_syscall_64+0xad/0x480 arch/x86/entry/syscall_64.c:94
+ entry_SYSCALL_64_after_hwframe+0x4b/0x53
+
+> As you are .edu, perhaps you have a reproducer for this bug?
+
+No, unfortunately.  syzkaller reported the crash but failed to
+reproduce it, so there is only the one trace.  The new part seems to be
+that a usbfs control request to the root hub can reach
+xhci_stop_device() while another thread is tearing that hub down.
+
+> That's an old bug, not sure how such things can still be happening?
+> It seems that xhci_free_dev() doesn't return until everything is
+> cleared, and I would naively expect USB core not to suspend the bus
+> until all devices are suspended or finished disconnecting.
+>
+> In testing, I see xhci_bus_suspend() 100 ms after disconnection, so
+> this race seems tricky to trigger. How have you done it?
+
+Agreed for the bus suspend path: usb_disconnect() is long done by then.
+xhci_stop_device() is also the per-port suspend helper for the root
+hub, and that path is reachable from userspace without any of that
+ordering, which is the window above.
+
+The patch makes xhci_stop_device() re-read xhci->devs[] and the "device
+is going away" marker under xhci->lock, and give up with -ENODEV
+instead of touching a device that xhci_free_dev() has already detached.
+For that check to mean anything, xhci_free_dev() has to clear
+virt_dev->udev under the same lock, which is the second hunk.
+
+If you think the mutual exclusion belongs higher up instead - do not
+let usbfs suspend a port while the hub is being unbound - I am happy to
+work on that; from your message it sounds like you would prefer the fix
+there.
+
+Thanks,
+YuanZhe
+
+Changes since v4:
+ - Commit message only, no code change: the request that reaches
+   xhci_stop_device() is SET_FEATURE(PORT_SUSPEND), not
+   CLEAR_FEATURE(PORT_SUSPEND) - the latter resumes the port and calls
+   xhci_ring_device().
+
+Changes since v3:
+ - Commit message only, no code change: the v3 text described the race
+   without saying how either side is reached, which made it look like it
+   had to collide with the system bus suspend.
+
+ drivers/usb/host/xhci-hub.c | 14 +++++++++-----
+ drivers/usb/host/xhci.c     |  3 +++
+ 2 files changed, 12 insertions(+), 5 deletions(-)
+
+diff --git a/drivers/usb/host/xhci-hub.c b/drivers/usb/host/xhci-hub.c
+index b0264bd8577a..9a3437248e04 100644
+--- a/drivers/usb/host/xhci-hub.c
++++ b/drivers/usb/host/xhci-hub.c
+@@ -463,17 +463,21 @@ static int xhci_stop_device(struct xhci_hcd *xhci, int slot_id, int suspend)
+ 	int i;
+ 
+ 	ret = 0;
+-	virt_dev = xhci->devs[slot_id];
+-	if (!virt_dev)
+-		return -ENODEV;
+-
+-	trace_xhci_stop_device(virt_dev);
+ 
+ 	cmd = xhci_alloc_command(xhci, true, GFP_NOIO);
+ 	if (!cmd)
+ 		return -ENOMEM;
+ 
+ 	spin_lock_irqsave(&xhci->lock, flags);
++	virt_dev = xhci->devs[slot_id];
++	if (!virt_dev || !virt_dev->udev) {
++		spin_unlock_irqrestore(&xhci->lock, flags);
++		xhci_free_command(xhci, cmd);
++		return -ENODEV;
++	}
++
++	trace_xhci_stop_device(virt_dev);
++
+ 	for (i = LAST_EP_INDEX; i > 0; i--) {
+ 		if (virt_dev->eps[i].ring && virt_dev->eps[i].ring->dequeue) {
+ 			struct xhci_ep_ctx *ep_ctx;
+diff --git a/drivers/usb/host/xhci.c b/drivers/usb/host/xhci.c
+index 5c759ad28199..9e375eb48f38 100644
+--- a/drivers/usb/host/xhci.c
++++ b/drivers/usb/host/xhci.c
+@@ -4128,9 +4128,12 @@ static void xhci_free_dev(struct usb_hcd *hcd, struct usb_device *udev)
+ 	trace_xhci_free_dev(slot_ctx);
+ 
+ 	/* Stop any wayward timer functions (which may grab the lock) */
++	spin_lock_irqsave(&xhci->lock, flags);
+ 	for (i = 0; i < 31; i++)
+ 		virt_dev->eps[i].ep_state &= ~EP_STOP_CMD_PENDING;
+ 	virt_dev->udev = NULL;
++	spin_unlock_irqrestore(&xhci->lock, flags);
++
+ 	xhci_disable_slot(xhci, udev->slot_id);
+ 
+ 	spin_lock_irqsave(&xhci->lock, flags);
+From patchwork Mon Nov  9 10:28:46 2026
+Content-Type: text/plain; charset="utf-8"
+MIME-Version: 1.0
+Content-Transfer-Encoding: 7bit
+X-Patchwork-Submitter: Michal Pecio <michal.pecio@gmail.com>
+X-Patchwork-Id: 14964105
+Authentication-Results: smtp.subspace.kernel.org;
+ arc=none smtp.remote-ip=209.85.128.52
+ARC-Seal: i=1; d=subspace.kernel.org; s=arc20261015; a=rsa-sha256; cv=none;
+	t=1794220132;
+	b=S0cHLxyAefJ0Oi59LG/k6ceIGDGFnOFYMOiD1FUPamkd5UlSclyGjwutzUTtr6y7P9P1
+	 chbxS1w26mUXHMeXpUl9r0Ut+l94MxnzM8/Xqgm0CdRvlSyqW3xpdqeqQ8coXvvtyKjAT
+	 SzMCNxA3HsouhZ628y9Bwu8eWxHtRne4yVeu/AvV2CQDXJO0e5CKIl/w41N3L4D0XCEYH
+	 19EU5AKvUgvSwQhWsz0Ed1VthmEoktr/7CBptIvRlCTt3LBOl/cH5d6ckyusV9T2X9Ha7
+	 WU3GTI7OX+/HyMCYeAQweko+Mr4M241c+oiBhkWFB/GakGFL1yIy1QlMrIujdU1FTaw==
+ARC-Message-Signature: i=1; d=subspace.kernel.org; s=arc20261015;
+	a=rsa-sha256; c=relaxed/relaxed; t=1794220132;
+	h=DMARC-Filter:Received:DKIM-Signature:X-Google-DKIM-Signature:
+	 X-Gm-Message-State:X-Gm-Gg:X-Received:Received:Date:From:To:Cc:
+	 Subject:Message-ID:MIME-Version:Content-Type:
+	 Content-Transfer-Encoding;
+	bh=ep5ShbwNy4Ud26de6VAtnzZOW23LrgMlmNEZoFSSBcg=;
+	b=LnqDcfhHWtYWNhb8KHlM+yVdH8+eMN47f+A+1yql9reuJSsXgbseGKYBzf6ndr8yxlxJ
+	 11LZ6XvTD6N2rMWqVuWlsfuLxltztjmZYuG+0HRxxHHVQafpk6UgPMZlSwmlP4PNgDSFF
+	 7pc0y11HgohWYqU1XgjpYmc/m2MQx6YZWL5OMhd+guL4Ar61yJ812I9dIqdfRcAYaaU0k
+	 ZhUnjtQNEfjaBxS0mth7V/zMDWE0gVwT4Omt8nSW4j+u/RwJ4k1GBOnEDehvH2xfWBZBK
+	 7J4DiSxnFXs+bpgvlMWfAUERhGBtY9B9aGWHXgZwQ4yTjK8NfkL87JHYpOM0ckiVOMA==
+ARC-Authentication-Results: i=1; smtp.subspace.kernel.org;
+	dmarc=pass header.from=gmail.com;
+	spf=pass smtp.mailfrom=gmail.com;
+	dkim=pass header.d=gmail.com header.i=@gmail.com header.a=rsa-sha256
+ header.s=20260707 header.b=L0cZQrCp;
+	arc=none smtp.remote-ip=209.85.128.52
+Received: from mail-wm1-f52.google.com (mail-wm1-f52.google.com
+ [209.85.128.52])
+	(using TLSv1.3 with cipher TLS_AES_128_GCM_SHA256 (128/128 bits)
+	 key-exchange X25519 server-signature ECDSA (prime256v1) server-digest
+ SHA256)
+	(No client certificate requested)
+	by smtp.subspace.kernel.org (Postfix) with ESMTPS id 690AF606A321
+	for <linux-usb@vger.kernel.org>; Mon,  9 Nov 2026 10:28:52 +0000 (UTC)
+DMARC-Filter: OpenDMARC Filter v1.4.2 smtp.subspace.kernel.org 690AF606A321
+Authentication-Results: smtp.subspace.kernel.org;
+ dmarc=pass (p=none dis=none) header.from=gmail.com
+Authentication-Results: smtp.subspace.kernel.org;
+ spf=pass smtp.mailfrom=gmail.com
+Authentication-Results: smtp.subspace.kernel.org;
+	dkim=pass (2048-bit key) header.d=gmail.com header.i=@gmail.com
+ header.a=rsa-sha256 header.s=20260707 header.b=L0cZQrCp
+Received: by mail-wm1-f52.google.com with SMTP id
+ 5b1f17b1804b1-4a20bde60a0so7211735e9.3
+        for <linux-usb@vger.kernel.org>; Mon, 09 Nov 2026 02:28:52 -0800 (PST)
+DKIM-Signature: v=1; a=rsa-sha256; c=relaxed/relaxed;
+        d=gmail.com; s=20260707; t=1794220131; x=1794824931;
+ darn=vger.kernel.org;
+        h=content-transfer-encoding:content-type:mime-version:message-id
+         :subject:cc:to:from:date:from:to:cc:subject:date:message-id:reply-to
+         :content-type;
+        bh=ep5ShbwNy4Ud26de6VAtnzZOW23LrgMlmNEZoFSSBcg=;
+        b=L0cZQrCpBmu0jyEsRyplQ8A3IgtO9APOOt5xa8TcH+P7fin8hXsrP8XXtN7DoXzLc9
+         hs8aA5DFA7xWk5enTgwvpxNK1tuh9wGci8DTpXMOCpvjxims3O3BVijRiG5hCaATcSLh
+         iVL8240bxdbTB4wtIMA5fxPiuYSzmpo2vZy0YCB8GKTBazXkX8gBPSZNvplwwxMhL4aU
+         GyvnO3HV4HZJ3QAp7EYXQ3Wd8/QJToIVtC7goj90YtGrQJ96RX0Z3yajqK2VQOhktwXy
+         RIaeK/4StIRWIOsJmGGVqgepaehuaSvXxP+Xj6QT6JJ1A8OzCavKmOQaM0o1tZCI3Fga
+         LcpQ==
+X-Google-DKIM-Signature: v=1; a=rsa-sha256; c=relaxed/relaxed;
+        d=1e100.net; s=20260707; t=1794220131; x=1794824931;
+        h=content-transfer-encoding:content-type:mime-version:message-id
+         :subject:cc:to:from:date:x-gm-gg:x-gm-message-state:from:to:cc
+         :subject:date:message-id:reply-to:content-type;
+        bh=ep5ShbwNy4Ud26de6VAtnzZOW23LrgMlmNEZoFSSBcg=;
+        b=Jqniv50ojiija8h7Z1r07s8SdAtWFwDSnS6EPVpzE+HpuJNOLkduZJaoZTRmdd6t70
+         OK70h4jEMYtpkCrBdBsJ6Dfiw/GVUC3ZoaebRAc27S6RMAnky1VYjE8FKx8TqWoptoaM
+         PTR+EXUTSFScCozSvxkz2upmQOwQlH+DCEbt5Me2Sjnmq5YPebHcA23U6JOZ4154MJE5
+         IhtGj3zkWIBw6QQiFBZ63egv1wOLpY4x09Ox7q0F0Ktfr+qNVLb5ZcZhKzPlRCx7yB43
+         15h5srFLOObDfH2EPRjtfacsN+94pln2JPsw11suR7LMl/FRWsdOU4lJpl6Zbp5nM81u
+         zY6g==
+X-Gm-Message-State: APuU4Z879uR02qIGHEo9Q4j/2mv24NYm0446TcWE3Sjo3Nirj258Qn9Z
+	Nsz+mf3eAM06pORdW0HEUvSzFUYMsgzXWHqA3zs5h6xjqP7iYwEra+hg
+X-Gm-Gg: AYBFou1j32rhjuUGpZDKaBNSWE73bbro1zqtM1Ci9P1odREw968Q5xSJCapwirVN8YU
+	e0HLLIfg1YogJ9GjVA1gustiFY7ZaX80scI9nYay2UiQ9gvRre3+34eJOCIgwNmh4TOOfWGSx8V
+	cCA2pZ81kakEU6ZmpeQBhBMEkCyGqzoaj1D0lpa0JpLSOvtJkdS0oLvZiGaFhHG9b0mqvqhDlE2
+	qBiQsCWWt4KlEZCsifI2nfj4Z+WkSCPuDfq15IElig0JrImSAtNefdC/y8Y7gBl9svKrrA0IA9X
+	ucHANncsveEuSsuHObVZRkJs8BRZw8mixzO8rEOao9hqaqV6n4IFqE/w3oA8CJ//g/xhBKxaUQ1
+	4FYAXt7wAh7NIYH7AFNANvwpikFKsMZ1sCfA40VMM9paRplkRtzSfw7kflGSaw9ktMOnD6JwnOC
+	Jx2FEBUJLEIzb7DNFX0wCvmdo2WbVrdWPaCgg5gPDHbsIOhEO8omgw4PKRo07rJ13sC1lwcVZG9
+	LBadQDUE3kkW1Fpbwh+/7uYanzd3ahiEPXhesrqZiwXqkSrj7UeJ1Xlq7uey3WRe/E/KI9G9S//
+	02pTNvTsWmy2AgzioeYTlByoYjOxgHKzk49R9rVY
+X-Received: by 2002:a05:600c:4e87:b0:4a3:12fb:1ef1 with SMTP id
+ 5b1f17b1804b1-4b963c8c87cmr68207505e9.29.1794220130601;
+        Mon, 09 Nov 2026 02:28:50 -0800 (PST)
+Received: from foxbook (bfg124.neoplus.adsl.tpnet.pl. [83.28.44.124])
+        by smtp.gmail.com with ESMTPSA id
+ 5b1f17b1804b1-4b7d54d6f93sm360827355e9.0.2026.11.09.02.28.49
+        (version=TLS1_2 cipher=AES128-SHA bits=128/128);
+        Mon, 09 Nov 2026 02:28:50 -0800 (PST)
+Date: Mon, 9 Nov 2026 11:28:46 +0100
+From: Michal Pecio <michal.pecio@gmail.com>
+To: Mathias Nyman <mathias.nyman@intel.com>, Greg Kroah-Hartman
+ <gregkh@linuxfoundation.org>
+Cc: linux-usb@vger.kernel.org, linux-kernel@vger.kernel.org
+Subject: [PATCH] usb: xhci: Fix ep0 maxpacket update on enabled slots
+Message-ID: <20261109112846.04bfeb0f.michal.pecio@gmail.com>
+X-Mailing-List: linux-usb@vger.kernel.org
+List-Id: <linux-usb.vger.kernel.org>
+List-Post: <mailto:linux-usb@vger.kernel.org>
+List-Help: <mailto:linux-usb+help@vger.kernel.org>
+List-Subscribe: <mailto:linux-usb+subscribe@vger.kernel.org>
+List-Unsubscribe: <mailto:linux-usb+unsubscribe@vger.kernel.org>
+List-Owner: <mailto:linux-usb+owner@vger.kernel.org>
+Precedence: list
+MIME-Version: 1.0
+
+A slot in Enabled state has uninitialized output contexts;
+it doesn't need and cannot accept Evaluate Context command.
+Attempting the command only results in a (harmless) warning,
+observed when core uses "old scheme" on a full-speed device:
+
+  WARN: invalid context state for evaluate context command.
+
+This problem doesn't seem to have existed before ep0 update
+was moved from urb_enqueue() to endpoint_reset(). USB core
+doesn't use URBs before enable_device() or address_device(),
+but it may call endpoint_reset() on ep0.
+
+A more serious bug has been identified by Sashiko review bot.
+Transaction Error of Address Device may cause the slot to be
+reallocated and left in Enabled state, but the input context
+is (needlessly) regenerated before actually being needed by
+the next Address Device. xhci_check_ep0_maxpacket() corrupts
+this context by copying uninitialized ep0 output context.
+
+This matters when core resets a device and doesn't reallocate
+udev after address_device() errors. Some HCs reject the next
+Address Device with Parameter Error, some break. ASMedia HCs
+write a Setup Stage TRB to the event ring and stop working:
+
+  ERROR unknown event type 2
+  INFO: task usbreset:4071 blocked for more than 122 seconds.
+
+This exact case is a relatively recent regression, but even
+if xhci_setup_device() didn't regenerate the input context
+on Transaction Error, next iteration could regenerate it and
+keep it there when command timeout leaves the slot Enabled.
+
+We can kill both bugs with one stone by checking slot state.
+If it's Enabled, do nothing and let next xhci_setup_device()
+configure ep0 later. It will actually ignore the packet size
+requested by core, but its defaults match core expectations
+at the time of address_device() and enable_device() calls.
+
+Fixes: e34900f46cd6 ("xhci: Reconfigure endpoint 0 max packet size only during endpoint reset")
+Fixes: af8e119f52e9 ("xhci: Fix Panther point NULL pointer deref at full-speed re-enumeration")
+Signed-off-by: Michal Pecio <michal.pecio@gmail.com>
+---
+ drivers/usb/host/xhci.c | 5 +++++
+ 1 file changed, 5 insertions(+)
+
+diff --git a/drivers/usb/host/xhci.c b/drivers/usb/host/xhci.c
+index e5c8b3a945a6..fa367d6cd21f 100644
+--- a/drivers/usb/host/xhci.c
++++ b/drivers/usb/host/xhci.c
+@@ -1566,6 +1566,11 @@ static int xhci_check_ep0_maxpacket(struct xhci_hcd *xhci, struct xhci_virt_devi
+ 	int hw_max_packet_size;
+ 	int ret = 0;
+ 
++	/* Only slots initialized by successful Address Device command need updating */
++	if (GET_SLOT_STATE(le32_to_cpu(xhci_get_slot_ctx(xhci, vdev->out_ctx)->dev_state))
++	    == SLOT_STATE_ENABLED)
++		return 0;
++
+ 	ep_ctx = xhci_get_ep_ctx(xhci, vdev->out_ctx, 0);
+ 	hw_max_packet_size = MAX_PACKET_DECODED(le32_to_cpu(ep_ctx->ep_info2));
+ 	max_packet_size = usb_endpoint_maxp(&vdev->udev->ep0.desc);
+From patchwork Tue Nov 10 02:38:07 2026
+Content-Type: text/plain; charset="utf-8"
+MIME-Version: 1.0
+Content-Transfer-Encoding: 7bit
+X-Patchwork-Submitter: Wesley Cheng <wesley.cheng@oss.qualcomm.com>
+X-Patchwork-Id: 14966266
+Authentication-Results: smtp.subspace.kernel.org;
+ arc=none smtp.remote-ip=205.220.168.131
+ARC-Seal: i=1; d=subspace.kernel.org; s=arc20261015; a=rsa-sha256; cv=none;
+	t=1794278303;
+	b=Qts0OEFbPNkFW8KgiSE4Kqa0MRNW8Ug7grD/sg6sCAEiSXlmauGDYjlqnspUwVCwGCZR
+	 0HtG8pkP7FoiT7CsulGgT9iDmT9ce16Z19Dqi1mKj9j3z4hNCAHiitFzPs/5FO5n0FJzI
+	 1bjaZCd3516jLYxnBNEpvsOK6bg1L/kdpfkY/L8/5ANiP/dBCtYHp1pf6QwJErjvZJHeQ
+	 usLS7PqtOexXJH7uI13d4lClAsucKWorc2ypFM69Ahsn26tqFZEfcwEbdI0E43H6+NsyL
+	 jcxfcRw5PN9Ju4tcsPPTspB1/reShZgBNh+krGKHqfpl/vuJDX8z3wryLHKDr/nxXTg==
+ARC-Message-Signature: i=1; d=subspace.kernel.org; s=arc20261015;
+	a=rsa-sha256; c=relaxed/relaxed; t=1794278303;
+	h=DMARC-Filter:Received:DKIM-Signature:Received:Received:
+	 DKIM-Signature:X-Google-DKIM-Signature:X-Gm-Message-State:X-Gm-Gg:
+	 X-Received:X-Received:Received:From:Date:Subject:MIME-Version:
+	 Content-Type:Content-Transfer-Encoding:Message-Id:References:
+	 In-Reply-To:To:Cc:X-Mailer:X-Proofpoint-Spam-Info:
+	 X-Proofpoint-Spam-Details-Enc:X-Authority-Analysis:
+	 X-Proofpoint-ORIG-GUID:X-Proofpoint-GUID:X-Proofpoint-Virus-Version:
+	 X-Proofpoint-Spam-Details;
+	bh=q4cC91N9RhqgKD2qCHYgdvM0qlmdbQhBjY9tX3xcT0k=;
+	b=z7ufQHb6Vpoc999zQPwHO2Fly6pHw9jUXNJm/IWFzzzWJ64NOEmoBL36REBf/ELJ2AMB
+	 6ok774OdNKcOvVWYwGYjw+yyWM0TngZqsBhBb0J+Vppi55mAWRNH3Lfbd9wCHTUuIFjTr
+	 nwYqxIE+3mz9y4ApMlKzfgMMYbHmyPWipz9dMrBZZvrY6UN92rdAv/q5plRZxU46zz5h1
+	 435ZRwaWNbxM42pOPI4XruS8+KUq5RndD/Ph3dUqz8elLguSRt5BJ3DWHO/TlPiJCZe/Q
+	 jp9j/YFrDDEhqFpBXD8VqsLEYPhah2FvMJuQaXde8XbnEMdigdYS8cwv8IDIl1YJDGg==
+ARC-Authentication-Results: i=1; smtp.subspace.kernel.org;
+	dmarc=pass header.from=oss.qualcomm.com;
+	spf=pass smtp.mailfrom=oss.qualcomm.com;
+	dkim=pass header.d=qualcomm.com header.i=@qualcomm.com header.a=rsa-sha256
+ header.s=qcppdkim1 header.b=c29rIQ9I;
+	dkim=pass header.d=oss.qualcomm.com header.i=@oss.qualcomm.com
+ header.a=rsa-sha256 header.s=google header.b=bAuiZEau;
+	arc=none smtp.remote-ip=205.220.168.131
+Received: from mx0a-0031df01.pphosted.com (mx0a-0031df01.pphosted.com
+ [205.220.168.131])
+	(using TLSv1.3 with cipher TLS_AES_256_GCM_SHA384 (256/256 bits)
+	 key-exchange X25519 server-signature ECDSA (prime256v1) server-digest
+ SHA256)
+	(No client certificate requested)
+	by smtp.subspace.kernel.org (Postfix) with ESMTPS id CE4F0606A330
+	for <linux-usb@vger.kernel.org>; Tue, 10 Nov 2026 02:38:22 +0000 (UTC)
+DMARC-Filter: OpenDMARC Filter v1.4.2 smtp.subspace.kernel.org CE4F0606A330
+Authentication-Results: smtp.subspace.kernel.org;
+ dmarc=pass (p=none dis=none) header.from=oss.qualcomm.com
+Authentication-Results: smtp.subspace.kernel.org;
+ spf=pass smtp.mailfrom=oss.qualcomm.com
+Authentication-Results: smtp.subspace.kernel.org;
+	dkim=pass (2048-bit key) header.d=qualcomm.com header.i=@qualcomm.com
+ header.a=rsa-sha256 header.s=qcppdkim1 header.b=c29rIQ9I;
+	dkim=pass (2048-bit key) header.d=oss.qualcomm.com header.i=@oss.qualcomm.com
+ header.a=rsa-sha256 header.s=google header.b=bAuiZEau
+Received: from pps.filterd (m0279865.ppops.net [127.0.0.1])
+	by mx0a-0031df01.pphosted.com (8.18.1.11/8.18.1.11) with ESMTP id
+ 6AA0isJL1850012
+	for <linux-usb@vger.kernel.org>; Tue, 10 Nov 2026 02:38:22 GMT
+DKIM-Signature: v=1; a=rsa-sha256; c=relaxed/relaxed; d=qualcomm.com; h=
+	cc:content-transfer-encoding:content-type:date:from:in-reply-to
+	:message-id:mime-version:references:subject:to; s=qcppdkim1; bh=
+	q4cC91N9RhqgKD2qCHYgdvM0qlmdbQhBjY9tX3xcT0k=; b=c29rIQ9IjlYx01iI
+	Gsf/ypiBEAhSB73FLPnpRnCOVBagg/nrnCHB9eHRgfcHSBDu0fCvScBekgev+omc
+	y050Jhh3nhD2X6PLlzbnZtiq5KYi/aOeyQUHblpJGuK16jFflQrJ3yrhCup0FP+9
+	DUqIlp46U5YSeffFUFWpDpu2OiDGji3y5ZQcLYPL/d32i6yhrrPEGiMgDS8taWTf
+	1rVPiaWFwreSloVBKll1VqdxL7kVVq5gckjRNOLXimpiOKtZdx/mvJ0CBDsa3ufa
+	/jnRDmG4V4ETnMHbwrkUabUekFbJIqCSKqeglyXAnjYlFVW5erGgspPtmFjaCe4O
+	J0RwkA==
+Received: from mail-dy1-f200.google.com (mail-dy1-f200.google.com
+ [74.125.82.200])
+	by mx0a-0031df01.pphosted.com (PPS) with ESMTPS id 4hucr5u75d-1
+	(version=TLSv1.3 cipher=TLS_AES_128_GCM_SHA256 bits=128 verify=NOT)
+	for <linux-usb@vger.kernel.org>; Tue, 10 Nov 2026 02:38:22 +0000 (GMT)
+Received: by mail-dy1-f200.google.com with SMTP id
+ 5a478bee46e88-36fa5673fccso3007670eec.1
+        for <linux-usb@vger.kernel.org>; Mon, 09 Nov 2026 18:38:22 -0800 (PST)
+DKIM-Signature: v=1; a=rsa-sha256; c=relaxed/relaxed;
+        d=oss.qualcomm.com; s=google; t=1794278302; x=1794883102;
+ darn=vger.kernel.org;
+        h=cc:to:in-reply-to:references:message-id:content-transfer-encoding
+         :content-type:mime-version:subject:date:from:from:to:cc:subject:date
+         :message-id:reply-to:content-type;
+        bh=q4cC91N9RhqgKD2qCHYgdvM0qlmdbQhBjY9tX3xcT0k=;
+        b=bAuiZEau+8FJ3DHFCjUS1ftDnAxPvBQJfjXKviLWnpg67dwFgnR5teq9yodXoRZ9qt
+         vieMgQY4ZAnRxT8HE50b/CkS5nnm+jyu/ILyK3jQau/yoLuNN+MEKaWo4D6Nr9MsivLs
+         wBjRXR+9R11rTeB2pG7yfERGnda1loZMNbSOntbOXbGI7JbeulM0TwA8AtjQZNoloMyW
+         Ohf+BZr+fozcEApU7HPSAZ58H6Xm+2tbLjIHlZNt2vdeV2YBbg4hNnR4kkiAsyAYpaHk
+         YO0n8BYa+5zdpAwgoDv5mD0t+24uSzHmtBfXWJWZpBwjM1ZSekEaHafn264J2n6XP+k4
+         UqeQ==
+X-Google-DKIM-Signature: v=1; a=rsa-sha256; c=relaxed/relaxed;
+        d=1e100.net; s=20260707; t=1794278302; x=1794883102;
+        h=cc:to:in-reply-to:references:message-id:content-transfer-encoding
+         :content-type:mime-version:subject:date:from:x-gm-gg
+         :x-gm-message-state:from:to:cc:subject:date:message-id:reply-to
+         :content-type;
+        bh=q4cC91N9RhqgKD2qCHYgdvM0qlmdbQhBjY9tX3xcT0k=;
+        b=dpWnhGXt97Px/UObX2KJHLczNuMeFYV1CyROBYHQixH/8rHzbnjh6xCFi7xINB0Ve0
+         4kFxzE+oF78uRAiSFHwlrtwalPZ/v4qUCEFWqyr/azTiziaqmqy5pUpWjmL6V5IFPpuo
+         jfCUq5QtNg4i6A3U6Y19datAi8QEBsOvjXl0yxud3yG+/nQNoA4RjRuUaikl5mFFkOLU
+         xb4ZoM9NJHCiJx3hsvLE7eVaHrK5Yziu4nD9PNnm70D8eGTBzAM4WXkbNMcIbbtNfzGe
+         asj4bbzE/B6egdBSsgrbA0qghRTs6EPawG8qnYhHFqREzPP+GYGMQvC12dwFGQuFURdX
+         X4gg==
+X-Gm-Message-State: APuU4Z/NfN1NyKAQOkD7ED2OHhVilYFSgJODivbEoiakYkRnaXY9AcIf
+	QxdUdFHbo94SVpBzidvUA7n6fFYxVWsT3YNLJ+9pHKmzW1fV+otqrDghgLz89TH4cL7NNs3IdqF
+	OavtG8m3kiJoVAIPiSSO1MuL2kjrddC6NNlStBUGIBR9zJSaejfRTDGB1L4hQ7eo=
+X-Gm-Gg: AYBFou0sXtQwq7Ug1CzNq1Cp1N5zZ8HHUBazXGbmUtmx5ReorKYngaQW0LCKZSzxYkf
+	SAyCVHcQXLc4Szs0x4pm9ICw0jn1OULyorjxEnxkQHZ9owfoTjKDF9uAWU7FDjJ4i8aTacKt7mb
+	KORUY+TAWWbbTxE5gGPXevBCPCCTBi5Z0HPqr0JFB47AiF6X7xiPcKOMtwrjYT0Sanf4az0hE0g
+	mYw1C+0jFrfaA0ZqzcWd6vyEmYJqropoKTzd37rL3+mbA/FhonzhISrDjA4Xv93kfQ78lGivVrx
+	LtaJfGXTXxU810umpi+9GeBYXjjH6GdQ/UXM/6WrXBUI38hfiScQhEG/AjUJzFBh5BFFgZYwauN
+	5P9JHNbRrt81keoWij4O7uk6/E4FgfR6Dq9iBCKOudYLpyKBSCrcNDaKosJIiUaPrkPIr/Zi+Et
+	hKu7yy3uZ5taGvCG2eY6gemTXw
+X-Received: by 2002:a05:7301:618b:10b0:36c:a93b:1ba3 with SMTP id
+ 5a478bee46e88-3751ee7bec5mr1628486eec.20.1794278301255;
+        Mon, 09 Nov 2026 18:38:21 -0800 (PST)
+X-Received: by 2002:a05:7301:618b:10b0:36c:a93b:1ba3 with SMTP id
+ 5a478bee46e88-3751ee7bec5mr1628456eec.20.1794278300600;
+        Mon, 09 Nov 2026 18:38:20 -0800 (PST)
+Received: from hu-wcheng-lv.qualcomm.com (Global_NAT1.qualcomm.com.
+ [129.46.96.20])
+        by smtp.gmail.com with ESMTPSA id
+ 5a478bee46e88-375212e7d24sm3800183eec.22.2026.11.09.18.38.20
+        (version=TLS1_3 cipher=TLS_AES_256_GCM_SHA384 bits=256/256);
+        Mon, 09 Nov 2026 18:38:20 -0800 (PST)
+From: Wesley Cheng <wesley.cheng@oss.qualcomm.com>
+Date: Mon, 09 Nov 2026 18:38:07 -0800
+Subject: [PATCH v6 1/4] usb: xhci: sideband: fix ring sg table for sub-page
+ TRB segments
+X-Mailing-List: linux-usb@vger.kernel.org
+List-Id: <linux-usb.vger.kernel.org>
+List-Post: <mailto:linux-usb@vger.kernel.org>
+List-Help: <mailto:linux-usb+help@vger.kernel.org>
+List-Subscribe: <mailto:linux-usb+subscribe@vger.kernel.org>
+List-Unsubscribe: <mailto:linux-usb+unsubscribe@vger.kernel.org>
+List-Owner: <mailto:linux-usb+owner@vger.kernel.org>
+Precedence: list
+MIME-Version: 1.0
+Message-Id: <20261109-16k_offload_v1_b4-v6-1-858c6e0e007d@oss.qualcomm.com>
+References: <20261109-16k_offload_v1_b4-v6-0-858c6e0e007d@oss.qualcomm.com>
+In-Reply-To: <20261109-16k_offload_v1_b4-v6-0-858c6e0e007d@oss.qualcomm.com>
+To: Mathias Nyman <mathias.nyman@intel.com>,
+        Greg Kroah-Hartman <gregkh@linuxfoundation.org>,
+        Jaroslav Kysela <perex@perex.cz>, Takashi Iwai <tiwai@suse.com>,
+        Michal Pecio <michal.pecio@gmail.com>
+Cc: linux-usb@vger.kernel.org, linux-kernel@vger.kernel.org,
+        linux-sound@vger.kernel.org,
+        Wesley Cheng <wesley.cheng@oss.qualcomm.com>
+X-Mailer: b4 0.13.0
+X-Proofpoint-Spam-Info: AW1haW4tMjYxMTEwMDAxMCBTYWx0ZWRfX1Ao5wfSBo+30
+ 6UhV5sRRRTvD8uBS3mGKQdR3MaR877BR8JXxI+GK/39xNZT5W15r6BmLoM5eKde7raKRtO0i1hl
+ 4B1Y936xFPOE8Q0n2J466/Wtjn9XvwE=
+X-Proofpoint-Spam-Details-Enc: AW1haW4tMjYxMTEwMDAxMCBTYWx0ZWRfX9JG6Y+B+9frK
+ G5gajkphpqMoxASSB4mTuCFGCa4ZIFvuZoppQ77bigbsoL832cmd4UWqO323EEfpnIIRpaFMlpI
+ T1mW1cooG/zfOsqRWp263XljtkRhzwS1Th2JiIcRD0QIc3ZEd/cDTpN4Anwm1+cnFP3LGIv8cjq
+ mJBpuRigN+FcCBjrQvrC+56yVlCu2eUstUj4YwZYNJJqT5qJxxMc6zfklvJuBy8MeLLK/zPAc25
+ g6v4ztWy9ojvANnSfOSHO7pScltmCVbcCuEgzFAgOPe+Gk2+w/zcz2WCbsXn0khQ73JjIPh6pd6
+ rC33FWIt3olvSB6/+Tn/c/MhzYl1LScVQvi2mskSEMdVjlypylrdUG/wS7jr6C7g8wSgHo7GgRO
+ 5fHzRERQB60B8e3m7eiVg6Ab8hxalAvdIL/+OQ9fLDyMrU7UfptIAMY7N4L+m/Ysw07W9Y9HhVE
+ hf3z4Mk404eJHxYqADg==
+X-Authority-Analysis: v=2.4 cv=ErlHPicA c=1 sm=1 tr=0 ts=6af2839e cx=c_pps
+ a=PfFC4Oe2JQzmKTvty2cRDw==:117 a=ouPCqIW2jiPt+lZRy3xVPw==:17
+ a=IkcTkHD0fZMA:10 a=zJRp6_cAMcgA:10 a=s4-Qcg_JpJYA:10
+ a=VkNPw1HP01LnGYTKEx00:22 a=u7WPNUs3qKkmUXheDGA7:22 a=Um2Pa8k9VHT-vaBCBUpS:22
+ a=EUspDBNiAAAA:8 a=zbI7ttHqI6kfeEXDPioA:9 a=QEXdDO2ut3YA:10
+ a=6Ab_bkdmUrQuMsNx7PHu:22
+X-Proofpoint-ORIG-GUID: uDDZDB2lvNstBFasM_JNKeyfF8ynOtvn
+X-Proofpoint-GUID: uDDZDB2lvNstBFasM_JNKeyfF8ynOtvn
+X-Proofpoint-Virus-Version: vendor=baseguard
+ engine=ICAP:2.0.293,Aquarius:18.0.1176,Hydra:6.1.138,FMLib:17.12.100.49
+ definitions=2026-11-10_01,2026-11-06_01,2025-10-01_01
+X-Proofpoint-Spam-Details: rule=outbound_notspam policy=outbound score=0
+ clxscore=1015 phishscore=0 malwarescore=0 spamscore=0 bulkscore=0
+ priorityscore=1501 suspectscore=0 impostorscore=0 lowpriorityscore=0
+ adultscore=0 classifier=typeunknown authscore=0 authtc= authcc=
+ route=outbound adjust=0 reason=mlx scancount=1 engine=8.22.0-2611040001
+ definitions=main-2611100010
+
+xhci_ring_to_sgtable() populated its sg_table via dma_get_sgtable()
+per segment and sg_alloc_table_from_pages(), both of which only
+operate at whole PAGE_SIZE granularity. Since TRB_SEGMENT_SIZE (4096)
+can be smaller than PAGE_SIZE, these helpers describe a full page for
+each ring segment on larger-PAGE_SIZE kernels (16K/64K), and cannot
+correctly represent segments that share the same physical page.
+
+Build the sg_table directly instead: allocate one sg entry per ring
+segment with sg_alloc_table(), and fill each entry explicitly with
+sg_set_page() using the segment's own page, TRB_SEGMENT_SIZE as the
+length, and offset_in_page() for the exact intra-page offset. Walk the
+table with for_each_sg() so this also works for chained sg tables.
+
+Assisted-by: Claude:claude-opus-5-5
+Signed-off-by: Wesley Cheng <wesley.cheng@oss.qualcomm.com>
+---
+ drivers/usb/host/xhci-sideband.c | 80 ++++++++++++++++++++++------------------
+ 1 file changed, 45 insertions(+), 35 deletions(-)
+
+diff --git a/drivers/usb/host/xhci-sideband.c b/drivers/usb/host/xhci-sideband.c
+index a5deeee4d5dc..d0c0f75d6085 100644
+--- a/drivers/usb/host/xhci-sideband.c
++++ b/drivers/usb/host/xhci-sideband.c
+@@ -8,68 +8,78 @@
+  * Author: Mathias Nyman
+  */
+ 
++#include <linux/dma-mapping.h>
+ #include <linux/usb/xhci-sideband.h>
+-#include <linux/dma-direct.h>
+ 
+ #include "xhci.h"
+ 
+ /* sideband internal helpers */
++static struct page *
++xhci_segment_to_page(struct device *dev, struct xhci_segment *seg)
++{
++	struct sg_table sgt;
++	struct page *page;
++
++	/*
++	 * Remapped coherent memory is in the vmalloc area, where
++	 * vmalloc_to_page() finds the page for any offset into the allocation.
++	 * dma_get_sgtable() could describe the buffer from the start of its
++	 * allocation instead.
++	 */
++	if (is_vmalloc_addr(seg->trbs))
++		return vmalloc_to_page(seg->trbs);
++
++	if (dma_get_sgtable(dev, &sgt, seg->trbs, seg->dma, TRB_SEGMENT_SIZE))
++		return NULL;
++
++	page = sg_page(sgt.sgl);
++	sg_free_table(&sgt);
++
++	return page;
++}
++
+ static struct sg_table *
+ xhci_ring_to_sgtable(struct xhci_sideband *sb, struct xhci_ring *ring)
+ {
++	struct device *dev = xhci_to_hcd(sb->xhci)->self.sysdev;
+ 	struct xhci_segment *seg;
+-	struct sg_table	*sgt;
+-	unsigned int n_pages;
+-	struct page **pages;
+-	struct device *dev;
+-	size_t sz;
++	struct sg_table *sgt;
++	struct scatterlist *sg;
++	struct page *page;
+ 	int i;
+ 
+-	dev = xhci_to_hcd(sb->xhci)->self.sysdev;
+-	sz = ring->num_segs * TRB_SEGMENT_SIZE;
+-	n_pages = PAGE_ALIGN(sz) >> PAGE_SHIFT;
+-	pages = kvmalloc_objs(struct page *, n_pages);
+-	if (!pages)
++	seg = ring->first_seg;
++	if (!seg)
+ 		return NULL;
+ 
+ 	sgt = kzalloc_obj(*sgt);
+-	if (!sgt) {
+-		kvfree(pages);
++	if (!sgt)
+ 		return NULL;
+-	}
+ 
+-	seg = ring->first_seg;
+-	if (!seg)
+-		goto err;
+-	/*
+-	 * Rings can potentially have multiple segments, create an array that
+-	 * carries page references to allocated segments.  Utilize the
+-	 * sg_alloc_table_from_pages() to create the sg table, and to ensure
+-	 * that page links are created.
+-	 */
+-	for (i = 0; i < ring->num_segs; i++) {
+-		dma_get_sgtable(dev, sgt, seg->trbs, seg->dma,
+-				TRB_SEGMENT_SIZE);
+-		pages[i] = sg_page(sgt->sgl);
+-		sg_free_table(sgt);
+-		seg = seg->next;
++	if (sg_alloc_table(sgt, ring->num_segs, GFP_KERNEL)) {
++		kfree(sgt);
++		return NULL;
+ 	}
+ 
+-	if (sg_alloc_table_from_pages(sgt, pages, n_pages, 0, sz, GFP_KERNEL))
+-		goto err;
++	for_each_sg(sgt->sgl, sg, sgt->orig_nents, i) {
++		page = xhci_segment_to_page(dev, seg);
++		if (!page)
++			goto err;
+ 
+-	kvfree(pages);
++		sg_set_page(sg, page, TRB_SEGMENT_SIZE, offset_in_page(seg->trbs));
++		seg = seg->next;
++	}
+ 
+ 	/*
+-	 * Save first segment dma address to sg dma_address field for the sideband
+-	 * client to have access to the IOVA of the ring.
++	 * Save the first segment DMA address for the sideband client. The returned
++	 * table is metadata and must not be passed to dma_map_sg().
+ 	 */
+ 	sg_dma_address(sgt->sgl) = ring->first_seg->dma;
+ 
+ 	return sgt;
+ 
+ err:
+-	kvfree(pages);
++	sg_free_table(sgt);
+ 	kfree(sgt);
+ 
+ 	return NULL;
+From patchwork Tue Nov 10 02:38:08 2026
+Content-Type: text/plain; charset="utf-8"
+MIME-Version: 1.0
+Content-Transfer-Encoding: 7bit
+X-Patchwork-Submitter: Wesley Cheng <wesley.cheng@oss.qualcomm.com>
+X-Patchwork-Id: 14966269
+Authentication-Results: smtp.subspace.kernel.org;
+ arc=none smtp.remote-ip=205.220.168.131
+ARC-Seal: i=1; d=subspace.kernel.org; s=arc20261015; a=rsa-sha256; cv=none;
+	t=1794278310;
+	b=qiHTwGdXhCUE2HHL0rMU3uEFKM7DLDoQvI046c2TIlSM0KGX1rfaejfI14tkNSZwBJ6i
+	 NAuCeSl7XlU33B1cEVV/OPR1YglF1YiHFvlzp+stk7Dsw83vAnweFWC0Iqjx3fMEWBeLl
+	 aOI0+9HzMVn11HpVAJxFQMA/3OdRLlLnetGPRKa8mtQ3etbbksQchzm80IUYJeC6B1yPG
+	 fKw7YJ4jN0+FEZGljLhobtdpxJIAzqF4dGHDkZh8qa/aTj3CZdjq5ChMC0uH8iucwVnpV
+	 t4EVNN4pjPQ+jx+1FJitT67v8fYMvdZr10z8wgeJOzcJ6dhgjxX/eYfWwFvRQtXvVxg==
+ARC-Message-Signature: i=1; d=subspace.kernel.org; s=arc20261015;
+	a=rsa-sha256; c=relaxed/relaxed; t=1794278310;
+	h=DMARC-Filter:Received:DKIM-Signature:Received:Received:
+	 DKIM-Signature:X-Google-DKIM-Signature:X-Gm-Message-State:X-Gm-Gg:
+	 X-Received:X-Received:Received:From:Date:Subject:MIME-Version:
+	 Content-Type:Content-Transfer-Encoding:Message-Id:References:
+	 In-Reply-To:To:Cc:X-Mailer:X-Proofpoint-Spam-Details-Enc:
+	 X-Proofpoint-Spam-Info:X-Proofpoint-ORIG-GUID:X-Authority-Analysis:
+	 X-Proofpoint-GUID:X-Proofpoint-Virus-Version:
+	 X-Proofpoint-Spam-Details;
+	bh=XaQB+U4GoYY66MC7GcPAIZ993UGlnF5ITav/WOOQC5Q=;
+	b=Gu7puQbqeExuz4hd79SG1U3MPKTA8TbsAaa11n7EhJjGT6M3FQSQ4toOLnIQYxBAlqWg
+	 KSqmqezV98YCdBgRg29t0LNAEBQibBr+MnQCQ7/ynmeaZ6abMUjpIQE887kHNsX/QzZYb
+	 d/4bTZXPr+P/4nnlCIEW6/tH5YxiA3z6tqfqH435PPzklcqqD9ygV2C6zuZ3XeMQG99bu
+	 AN5UtUCo9QGPf4srDtFd74ZGyP5p3qrt9oa1VwKMilRfIpRaZPnncov2rT0iEdI2QMiJ9
+	 /iVwli+KS8qBJYyKK5GI3xOfUdbjmyAlgkafG2KvIVrbpDJaKFhTQoZbSEMwLyCiQQQ==
+ARC-Authentication-Results: i=1; smtp.subspace.kernel.org;
+	dmarc=pass header.from=oss.qualcomm.com;
+	spf=pass smtp.mailfrom=oss.qualcomm.com;
+	dkim=pass header.d=qualcomm.com header.i=@qualcomm.com header.a=rsa-sha256
+ header.s=qcppdkim1 header.b=Bc9ljv0p;
+	dkim=pass header.d=oss.qualcomm.com header.i=@oss.qualcomm.com
+ header.a=rsa-sha256 header.s=google header.b=MUAKy2yE;
+	arc=none smtp.remote-ip=205.220.168.131
+Received: from mx0a-0031df01.pphosted.com (mx0a-0031df01.pphosted.com
+ [205.220.168.131])
+	(using TLSv1.3 with cipher TLS_AES_256_GCM_SHA384 (256/256 bits)
+	 key-exchange X25519 server-signature ECDSA (prime256v1) server-digest
+ SHA256)
+	(No client certificate requested)
+	by smtp.subspace.kernel.org (Postfix) with ESMTPS id 178A560A260D
+	for <linux-usb@vger.kernel.org>; Tue, 10 Nov 2026 02:38:24 +0000 (UTC)
+DMARC-Filter: OpenDMARC Filter v1.4.2 smtp.subspace.kernel.org 178A560A260D
+Authentication-Results: smtp.subspace.kernel.org;
+ dmarc=pass (p=none dis=none) header.from=oss.qualcomm.com
+Authentication-Results: smtp.subspace.kernel.org;
+ spf=pass smtp.mailfrom=oss.qualcomm.com
+Authentication-Results: smtp.subspace.kernel.org;
+	dkim=pass (2048-bit key) header.d=qualcomm.com header.i=@qualcomm.com
+ header.a=rsa-sha256 header.s=qcppdkim1 header.b=Bc9ljv0p;
+	dkim=pass (2048-bit key) header.d=oss.qualcomm.com header.i=@oss.qualcomm.com
+ header.a=rsa-sha256 header.s=google header.b=MUAKy2yE
+Received: from pps.filterd (m0279863.ppops.net [127.0.0.1])
+	by mx0a-0031df01.pphosted.com (8.18.1.11/8.18.1.11) with ESMTP id
+ 6AA0jJL51804458
+	for <linux-usb@vger.kernel.org>; Tue, 10 Nov 2026 02:38:23 GMT
+DKIM-Signature: v=1; a=rsa-sha256; c=relaxed/relaxed; d=qualcomm.com; h=
+	cc:content-transfer-encoding:content-type:date:from:in-reply-to
+	:message-id:mime-version:references:subject:to; s=qcppdkim1; bh=
+	XaQB+U4GoYY66MC7GcPAIZ993UGlnF5ITav/WOOQC5Q=; b=Bc9ljv0p4HXJhOz9
+	CfGHi9G3sztFEtrvfkiBj2rzlMXH0Yl6eliWTXci704Ks7hl0CRIkRGcXJezxvr7
+	A3RajH5n6BWe+MbRHNOF+PQc6ZyXa8rKEZ/C/8l29pchNOcsJp1TnrEWqHtoFz8W
+	nLwVjArfrs5iIz8LwaYpuhQ9DnyfDulndx9njI5kLJo+9puHUlwMtwHTj14hRv7z
+	MLGda0TmIWw4yGqMfEnEpzD+GJVk6ZTFsF61u5tF91u3DvLcz3hDKD8EpKkzQzTk
+	hB022orpzhkvz2onvOJxHzm82nDMmDNFyzPt02QtDL8WIGsqlsa9jg+mtCx0vAHS
+	SFcxFQ==
+Received: from mail-dy1-f199.google.com (mail-dy1-f199.google.com
+ [74.125.82.199])
+	by mx0a-0031df01.pphosted.com (PPS) with ESMTPS id 4hucapb8fn-1
+	(version=TLSv1.3 cipher=TLS_AES_128_GCM_SHA256 bits=128 verify=NOT)
+	for <linux-usb@vger.kernel.org>; Tue, 10 Nov 2026 02:38:23 +0000 (GMT)
+Received: by mail-dy1-f199.google.com with SMTP id
+ 5a478bee46e88-36ecd5db581so540016eec.0
+        for <linux-usb@vger.kernel.org>; Mon, 09 Nov 2026 18:38:23 -0800 (PST)
+DKIM-Signature: v=1; a=rsa-sha256; c=relaxed/relaxed;
+        d=oss.qualcomm.com; s=google; t=1794278303; x=1794883103;
+ darn=vger.kernel.org;
+        h=cc:to:in-reply-to:references:message-id:content-transfer-encoding
+         :content-type:mime-version:subject:date:from:from:to:cc:subject:date
+         :message-id:reply-to:content-type;
+        bh=XaQB+U4GoYY66MC7GcPAIZ993UGlnF5ITav/WOOQC5Q=;
+        b=MUAKy2yEFVDyyTrF2ylW79HcMFgWNNli0mwkKGc5kVCNZy4tzDgUsCPzx/L2JTI1rr
+         gAVTWsbGPK8wZ3/4NjTpgOmkwQ7K123tmTenfFl8fnoarrme4Y3CS/QfdlyA1zLBsGo8
+         6TP0VBxVQsOOKA78YLucPnSK1mi4GuIW89+7hV5035PvR6xQeJeXhUUzUFVBcV5u1Oyw
+         upkmlt3vIjDVqbTeu+3qXEGP3JM4Z+Tst7QU3UVSbpGegMVCtj1U/RCvXcfRTNiPETBF
+         KpCF8FUTaPDx2V9nNhNCyYLiZ2X799uHqhCpFeruFJilzekFraRmcZjTKpfZdYbcZfuf
+         H4sg==
+X-Google-DKIM-Signature: v=1; a=rsa-sha256; c=relaxed/relaxed;
+        d=1e100.net; s=20260707; t=1794278303; x=1794883103;
+        h=cc:to:in-reply-to:references:message-id:content-transfer-encoding
+         :content-type:mime-version:subject:date:from:x-gm-gg
+         :x-gm-message-state:from:to:cc:subject:date:message-id:reply-to
+         :content-type;
+        bh=XaQB+U4GoYY66MC7GcPAIZ993UGlnF5ITav/WOOQC5Q=;
+        b=MPsVJ+Rok4U5DpnrIBXzz8ODFz7YgjT3zX47ZsbsHi4ybn7kRFC3Axyuipv7+OXWrB
+         Fj0XrOZeo4pD8XrnLNX4gXbxSqPRzfeFcccM/huad4HLPKb5aHSFLEhkmzcchK+unNob
+         ZD+fJPshdNTO1R3Bpkyer5WL24Bh/wNiUQH4wfii1fC3O3an3bdWOicJ9o4yXBkBeM3h
+         Oso3UV/2Rcg/m2j0nvviuHWKyX1RSv9s/JBh0XUqz6AxWYWMFmUopUZTF56gCLUwyKzK
+         Es5TpPI8iSsHFxjonHZtcEn2tYg8+6f2gk2/6lJrbOFnDPbYPyVLISekDUY0u8CP4AQq
+         N2XQ==
+X-Gm-Message-State: APuU4Z/w6dj+7xdptv2o9pxuGeqBDcJTnGtH3A7gl/Hyhs9/iJFlzMmh
+	qaB3T4a5SstjWEpL/xlcR0gQdOCoLCQbui2Bq77q5Nx1UZFLN3E8+tPHR+LYNtyjgKLaBhSz0Lo
+	tMofWtZ2oEW0ocD0C9L0ID4YDSAwq3byrR1t0B+PfveREQVKOu5rcOH8ol3Q5Cqc=
+X-Gm-Gg: AYBFou02xMjLKSQFDPLceGN7aYBKaQCfS1Pb3YQ5EF7grfFWxSX0ixMhRqsOLXky3FJ
+	7tE9PNGhZYQBWxoR60m/AgZAoX2fZyT9wFDEj2Pmds2lrxaXs1yCzovfkJmP84QfzKPMYKeccQw
+	uHMGsHQMUiwODbWcFxJLrGKTfJjNZxJFqWJ6uiKMv2mdr88yJt1PmXmTgjavearmMwmLNK011yF
+	gEsDg4iJE4+V5YYvc0cGk0mODPxS9TwbLiDpiS2fLTxLTMKFChgfxmqDYZ0LcpOPJX1BL6k7mPi
+	nVpsJ31Go3SyGz01xB9PNuOnW1AYWQcOIADY5qHlbaaV6okU5kQukPe6fQCwKzYGDnklnoO9lRC
+	wi9ReJbSLc2ZhidvMfw/m8U5P5do48znHX2syGFMMqqEiUlE7AhlYKQRrLDuZiauZPWWMdei+2B
+	CccZmCdf2/a/XcbNEHZqwV1jZK
+X-Received: by 2002:a05:7301:4d0a:b0:36c:b138:651e with SMTP id
+ 5a478bee46e88-3751f659239mr1461357eec.22.1794278302177;
+        Mon, 09 Nov 2026 18:38:22 -0800 (PST)
+X-Received: by 2002:a05:7301:4d0a:b0:36c:b138:651e with SMTP id
+ 5a478bee46e88-3751f659239mr1461328eec.22.1794278301375;
+        Mon, 09 Nov 2026 18:38:21 -0800 (PST)
+Received: from hu-wcheng-lv.qualcomm.com (Global_NAT1.qualcomm.com.
+ [129.46.96.20])
+        by smtp.gmail.com with ESMTPSA id
+ 5a478bee46e88-375212e7d24sm3800183eec.22.2026.11.09.18.38.20
+        (version=TLS1_3 cipher=TLS_AES_256_GCM_SHA384 bits=256/256);
+        Mon, 09 Nov 2026 18:38:20 -0800 (PST)
+From: Wesley Cheng <wesley.cheng@oss.qualcomm.com>
+Date: Mon, 09 Nov 2026 18:38:08 -0800
+Subject: [PATCH v6 2/4] usb: xhci: Allocate sideband ring segments with
+ dma_alloc_coherent()
+X-Mailing-List: linux-usb@vger.kernel.org
+List-Id: <linux-usb.vger.kernel.org>
+List-Post: <mailto:linux-usb@vger.kernel.org>
+List-Help: <mailto:linux-usb+help@vger.kernel.org>
+List-Subscribe: <mailto:linux-usb+subscribe@vger.kernel.org>
+List-Unsubscribe: <mailto:linux-usb+unsubscribe@vger.kernel.org>
+List-Owner: <mailto:linux-usb+owner@vger.kernel.org>
+Precedence: list
+MIME-Version: 1.0
+Message-Id: <20261109-16k_offload_v1_b4-v6-2-858c6e0e007d@oss.qualcomm.com>
+References: <20261109-16k_offload_v1_b4-v6-0-858c6e0e007d@oss.qualcomm.com>
+In-Reply-To: <20261109-16k_offload_v1_b4-v6-0-858c6e0e007d@oss.qualcomm.com>
+To: Mathias Nyman <mathias.nyman@intel.com>,
+        Greg Kroah-Hartman <gregkh@linuxfoundation.org>,
+        Jaroslav Kysela <perex@perex.cz>, Takashi Iwai <tiwai@suse.com>,
+        Michal Pecio <michal.pecio@gmail.com>
+Cc: linux-usb@vger.kernel.org, linux-kernel@vger.kernel.org,
+        linux-sound@vger.kernel.org,
+        Wesley Cheng <wesley.cheng@oss.qualcomm.com>,
+        Mathias Nyman <mathias.nyman@linux.intel.com>
+X-Mailer: b4 0.13.0
+X-Proofpoint-Spam-Details-Enc: AW1haW4tMjYxMTEwMDAxMCBTYWx0ZWRfXxaCL2dd36wwb
+ K8XCj6PRIkbx4J4mExqZXqNIHh9ZUWxu+mu/PmVql+bGy1exM1DBvYHfRXveWJjeIp3556cmy+b
+ nj3BGZzL9gVbdrURAQj0P1+gi2aiJG9mCydDjuF0/pulJwhIWPTrzaBVwld9Cjq1mjs4TkGV8VN
+ 3Myw3y13Rto8EGxQVOO01m7rQkFySgIUxStKsITNWQum4TzC48kqNRZaWib+kCc3uGlG14wcRCh
+ ZcI1Z6jPXquWhmY0nkBCc8Fn3K36pkPhQ3Rc9ISyM8aRENBNtNJSOtqiHFtNR341a8S9bR8IPTz
+ bo324qmDx3vUXoKWrkhJPTxuo0UjIE5uNX+uXHAskCp0mB94Wcty4Ys8/9q+OIBb0b/nJhGR92C
+ 9pYTulj5N3PxD/yaFnAiaZ6bQkUxrfkkNEzJse+X1u/lwBmoMTpdh1BfQ9qmLqg+IKKwSlA04DT
+ wllvuThN70XE12mo4vg==
+X-Proofpoint-Spam-Info: AW1haW4tMjYxMTEwMDAxMCBTYWx0ZWRfX8PoQ1PRAnIcY
+ MmROLb4/r88Fk2857gugTw2WHWbYLoGGXdeR1fxDh4NwXeiNsHD387Gh6FvUIDTKoqRibYakD5s
+ FxtYMfiXEb1SRXKEkJs9O3F0lkJGObo=
+X-Proofpoint-ORIG-GUID: yKc_ghbd2PB1HZIIEJEy15ux74RtRBHf
+X-Authority-Analysis: v=2.4 cv=TaQDJhQh c=1 sm=1 tr=0 ts=6af2839f cx=c_pps
+ a=cFYjgdjTJScbgFmBucgdfQ==:117 a=ouPCqIW2jiPt+lZRy3xVPw==:17
+ a=IkcTkHD0fZMA:10 a=zJRp6_cAMcgA:10 a=s4-Qcg_JpJYA:10
+ a=VkNPw1HP01LnGYTKEx00:22 a=u7WPNUs3qKkmUXheDGA7:22 a=yOCtJkima9RkubShWh1s:22
+ a=QyXUC8HyAAAA:8 a=EUspDBNiAAAA:8 a=NecMWWT7E0M2Fxj5b8MA:9 a=QEXdDO2ut3YA:10
+ a=scEy_gLbYbu1JhEsrz4S:22
+X-Proofpoint-GUID: yKc_ghbd2PB1HZIIEJEy15ux74RtRBHf
+X-Proofpoint-Virus-Version: vendor=baseguard
+ engine=ICAP:2.0.293,Aquarius:18.0.1176,Hydra:6.1.138,FMLib:17.12.100.49
+ definitions=2026-11-10_01,2026-11-06_01,2025-10-01_01
+X-Proofpoint-Spam-Details: rule=outbound_notspam policy=outbound score=0
+ suspectscore=0 phishscore=0 impostorscore=0 adultscore=0 lowpriorityscore=0
+ malwarescore=0 clxscore=1015 bulkscore=0 spamscore=0 priorityscore=1501
+ classifier=typeunknown authscore=0 authtc= authcc= route=outbound adjust=0
+ reason=mlx scancount=1 engine=8.22.0-2611040001 definitions=main-2611100010
+
+Ring segments are normally allocated from a shared DMA pool sized and
+aligned to TRB_SEGMENT_SIZE (4096 bytes). On kernels built with a
+larger PAGE_SIZE (e.g. 16K or 64K page arches), multiple segments can
+share the same physical page.
+
+A sideband client that maps a ring buffer directly via the IOMMU
+(which operates at page granularity) would then also expose any other
+ring segment sharing that page, as well as the dma_pool bookkeeping
+kept in free blocks, to the entity handling the offloaded endpoints.
+
+Add a no_pool_alloc flag for endpoints and rings, which has the ring
+segments allocated with dma_alloc_coherent() instead of from
+xhci->segment_pool. Coherent allocations are page aligned, so each of
+these segments gets a page of its own. When PAGE_SIZE is larger than
+TRB_SEGMENT_SIZE, xhci_sideband_add_endpoint() sets the flag for the
+endpoint, and xhci_sideband_create_interrupter() requests it for the
+secondary event ring. Normal (non-offloaded) endpoints, and kernels
+using 4K pages, are unaffected, as they keep allocating from
+xhci->segment_pool.
+
+xHCI still owns and frees these rings once the endpoint has been
+dropped or the slot disabled. All of the ring free paths run in
+sleepable context, except for xhci_free_dev(), which frees the virt
+device while holding xhci->lock with interrupts disabled, where
+dma_free_coherent() can't be used. Detach these rings while holding the
+lock, after the slot is disabled, and free them once it is released.
+
+Since xHCI never queues transfers to a sideband ring, refuse ring
+expansion for these rings.
+
+Suggested-by: Mathias Nyman <mathias.nyman@linux.intel.com>
+Assisted-by: Claude:claude-opus-5-5
+Signed-off-by: Wesley Cheng <wesley.cheng@oss.qualcomm.com>
+---
+ drivers/usb/host/xhci-mem.c      | 63 ++++++++++++++++++++++++++++++----------
+ drivers/usb/host/xhci-sideband.c |  9 +++++-
+ drivers/usb/host/xhci.c          | 13 +++++++++
+ drivers/usb/host/xhci.h          |  5 +++-
+ 4 files changed, 73 insertions(+), 17 deletions(-)
+
+diff --git a/drivers/usb/host/xhci-mem.c b/drivers/usb/host/xhci-mem.c
+index 75577f441cdd..d280023ecbce 100644
+--- a/drivers/usb/host/xhci-mem.c
++++ b/drivers/usb/host/xhci-mem.c
+@@ -26,10 +26,15 @@
+  *
+  * Section 4.11.1.1:
+  * "All components of all Command and Transfer TRBs shall be initialized to '0'"
++ *
++ * If no_pool_alloc is set, the segment is allocated with dma_alloc_coherent()
++ * instead of from the segment pool. Coherent allocations are page aligned, so
++ * the segment then has a page of its own.
+  */
+ static struct xhci_segment *xhci_segment_alloc(struct xhci_hcd *xhci,
+ 					       unsigned int max_packet,
+ 					       unsigned int num,
++					       bool no_pool_alloc,
+ 					       gfp_t flags)
+ {
+ 	struct xhci_segment *seg;
+@@ -40,7 +45,11 @@ static struct xhci_segment *xhci_segment_alloc(struct xhci_hcd *xhci,
+ 	if (!seg)
+ 		return NULL;
+ 
+-	seg->trbs = dma_pool_zalloc(xhci->segment_pool, flags, &dma);
++	if (no_pool_alloc)
++		seg->trbs = dma_alloc_coherent(dev, TRB_SEGMENT_SIZE, &dma, flags);
++	else
++		seg->trbs = dma_pool_zalloc(xhci->segment_pool, flags, &dma);
++
+ 	if (!seg->trbs) {
+ 		kfree(seg);
+ 		return NULL;
+@@ -50,7 +59,10 @@ static struct xhci_segment *xhci_segment_alloc(struct xhci_hcd *xhci,
+ 		seg->bounce_buf = kzalloc_node(max_packet, flags,
+ 					dev_to_node(dev));
+ 		if (!seg->bounce_buf) {
+-			dma_pool_free(xhci->segment_pool, seg->trbs, dma);
++			if (no_pool_alloc)
++				dma_free_coherent(dev, TRB_SEGMENT_SIZE, seg->trbs, dma);
++			else
++				dma_pool_free(xhci->segment_pool, seg->trbs, dma);
+ 			kfree(seg);
+ 			return NULL;
+ 		}
+@@ -62,10 +74,15 @@ static struct xhci_segment *xhci_segment_alloc(struct xhci_hcd *xhci,
+ 	return seg;
+ }
+ 
+-static void xhci_segment_free(struct xhci_hcd *xhci, struct xhci_segment *seg)
++static void xhci_segment_free(struct xhci_hcd *xhci, struct xhci_segment *seg,
++			      bool no_pool_alloc)
+ {
+ 	if (seg->trbs) {
+-		dma_pool_free(xhci->segment_pool, seg->trbs, seg->dma);
++		if (no_pool_alloc)
++			dma_free_coherent(xhci_to_hcd(xhci)->self.sysdev,
++					  TRB_SEGMENT_SIZE, seg->trbs, seg->dma);
++		else
++			dma_pool_free(xhci->segment_pool, seg->trbs, seg->dma);
+ 		seg->trbs = NULL;
+ 	}
+ 	kfree(seg->bounce_buf);
+@@ -81,7 +98,7 @@ static void xhci_ring_segments_free(struct xhci_hcd *xhci, struct xhci_ring *rin
+ 
+ 	while (seg) {
+ 		next = seg->next;
+-		xhci_segment_free(xhci, seg);
++		xhci_segment_free(xhci, seg, ring->no_pool_alloc);
+ 		seg = next;
+ 	}
+ }
+@@ -334,7 +351,7 @@ static int xhci_alloc_segments_for_ring(struct xhci_hcd *xhci, struct xhci_ring
+ 	struct xhci_segment *prev;
+ 	unsigned int num = 0;
+ 
+-	prev = xhci_segment_alloc(xhci, ring->bounce_buf_len, num, flags);
++	prev = xhci_segment_alloc(xhci, ring->bounce_buf_len, num, ring->no_pool_alloc, flags);
+ 	if (!prev)
+ 		return -ENOMEM;
+ 	num++;
+@@ -343,7 +360,8 @@ static int xhci_alloc_segments_for_ring(struct xhci_hcd *xhci, struct xhci_ring
+ 	while (num < ring->num_segs) {
+ 		struct xhci_segment	*next;
+ 
+-		next = xhci_segment_alloc(xhci, ring->bounce_buf_len, num, flags);
++		next = xhci_segment_alloc(xhci, ring->bounce_buf_len, num,
++					  ring->no_pool_alloc, flags);
+ 		if (!next)
+ 			goto free_segments;
+ 
+@@ -369,8 +387,9 @@ static int xhci_alloc_segments_for_ring(struct xhci_hcd *xhci, struct xhci_ring
+  * Set the end flag and the cycle toggle bit on the last segment.
+  * See section 4.9.1 and figures 15 and 16.
+  */
+-struct xhci_ring *xhci_ring_alloc(struct xhci_hcd *xhci, unsigned int num_segs,
+-				  enum xhci_ring_type type, unsigned int max_packet, gfp_t flags)
++static struct xhci_ring *__xhci_ring_alloc(struct xhci_hcd *xhci, unsigned int num_segs,
++					   enum xhci_ring_type type, unsigned int max_packet,
++					   bool no_pool_alloc, gfp_t flags)
+ {
+ 	struct xhci_ring	*ring;
+ 	int ret;
+@@ -382,6 +401,7 @@ struct xhci_ring *xhci_ring_alloc(struct xhci_hcd *xhci, unsigned int num_segs,
+ 
+ 	ring->num_segs = num_segs;
+ 	ring->bounce_buf_len = max_packet;
++	ring->no_pool_alloc = no_pool_alloc;
+ 	INIT_LIST_HEAD(&ring->td_list);
+ 	ring->type = type;
+ 	if (num_segs == 0)
+@@ -398,6 +418,12 @@ struct xhci_ring *xhci_ring_alloc(struct xhci_hcd *xhci, unsigned int num_segs,
+ 	return NULL;
+ }
+ 
++struct xhci_ring *xhci_ring_alloc(struct xhci_hcd *xhci, unsigned int num_segs,
++				  enum xhci_ring_type type, unsigned int max_packet, gfp_t flags)
++{
++	return __xhci_ring_alloc(xhci, num_segs, type, max_packet, false, flags);
++}
++
+ void xhci_free_endpoint_ring(struct xhci_hcd *xhci,
+ 		struct xhci_virt_device *virt_dev,
+ 		unsigned int ep_index)
+@@ -419,8 +445,12 @@ int xhci_ring_expansion(struct xhci_hcd *xhci, struct xhci_ring *ring,
+ 	if (num_new_segs == 0)
+ 		return 0;
+ 
++	if (ring->no_pool_alloc)
++		return -EINVAL;
++
+ 	new_ring.num_segs = num_new_segs;
+ 	new_ring.bounce_buf_len = ring->bounce_buf_len;
++	new_ring.no_pool_alloc = false;
+ 	new_ring.type = ring->type;
+ 	ret = xhci_alloc_segments_for_ring(xhci, &new_ring, flags);
+ 	if (ret)
+@@ -1488,7 +1518,8 @@ int xhci_endpoint_init(struct xhci_hcd *xhci,
+ 
+ 	/* Set up the endpoint ring */
+ 	virt_dev->eps[ep_index].new_ring =
+-		xhci_ring_alloc(xhci, 2, ring_type, max_packet, mem_flags);
++		__xhci_ring_alloc(xhci, 2, ring_type, max_packet,
++				  virt_dev->eps[ep_index].no_pool_alloc, mem_flags);
+ 	if (!virt_dev->eps[ep_index].new_ring)
+ 		return -ENOMEM;
+ 
+@@ -2305,7 +2336,8 @@ static int xhci_setup_port_arrays(struct xhci_hcd *xhci, gfp_t flags)
+ }
+ 
+ static struct xhci_interrupter *
+-xhci_alloc_interrupter(struct xhci_hcd *xhci, unsigned int segs, gfp_t flags)
++xhci_alloc_interrupter(struct xhci_hcd *xhci, unsigned int segs, bool no_pool_alloc,
++		       gfp_t flags)
+ {
+ 	struct device *dev = xhci_to_hcd(xhci)->self.sysdev;
+ 	struct xhci_interrupter *ir;
+@@ -2322,7 +2354,7 @@ xhci_alloc_interrupter(struct xhci_hcd *xhci, unsigned int segs, gfp_t flags)
+ 	if (!ir)
+ 		return NULL;
+ 
+-	ir->event_ring = xhci_ring_alloc(xhci, segs, TYPE_EVENT, 0, flags);
++	ir->event_ring = __xhci_ring_alloc(xhci, segs, TYPE_EVENT, 0, no_pool_alloc, flags);
+ 	if (!ir->event_ring) {
+ 		xhci_warn(xhci, "Failed to allocate interrupter event ring\n");
+ 		kfree(ir);
+@@ -2370,7 +2402,8 @@ void xhci_add_interrupter(struct xhci_hcd *xhci, unsigned int intr_num)
+ 
+ struct xhci_interrupter *
+ xhci_create_secondary_interrupter(struct usb_hcd *hcd, unsigned int segs,
+-				  u32 imod_interval, unsigned int intr_num)
++				  u32 imod_interval, unsigned int intr_num,
++				  bool no_pool_alloc)
+ {
+ 	struct xhci_hcd *xhci = hcd_to_xhci(hcd);
+ 	struct xhci_interrupter *ir;
+@@ -2381,7 +2414,7 @@ xhci_create_secondary_interrupter(struct usb_hcd *hcd, unsigned int segs,
+ 	    intr_num >= xhci->max_interrupters)
+ 		return NULL;
+ 
+-	ir = xhci_alloc_interrupter(xhci, segs, GFP_KERNEL);
++	ir = xhci_alloc_interrupter(xhci, segs, no_pool_alloc, GFP_KERNEL);
+ 	if (!ir)
+ 		return NULL;
+ 
+@@ -2512,7 +2545,7 @@ int xhci_mem_init(struct xhci_hcd *xhci, gfp_t flags)
+ 	if (!xhci->interrupters)
+ 		goto fail;
+ 
+-	xhci->interrupters[0] = xhci_alloc_interrupter(xhci, 0, flags);
++	xhci->interrupters[0] = xhci_alloc_interrupter(xhci, 0, false, flags);
+ 	if (!xhci->interrupters[0])
+ 		goto fail;
+ 
+diff --git a/drivers/usb/host/xhci-sideband.c b/drivers/usb/host/xhci-sideband.c
+index d0c0f75d6085..a88698b085c7 100644
+--- a/drivers/usb/host/xhci-sideband.c
++++ b/drivers/usb/host/xhci-sideband.c
+@@ -98,6 +98,7 @@ __xhci_sideband_remove_endpoint(struct xhci_sideband *sb, struct xhci_virt_ep *e
+ 	xhci_stop_endpoint_sync(sb->xhci, ep, 0, GFP_KERNEL);
+ 
+ 	ep->sideband = NULL;
++	ep->no_pool_alloc = false;
+ 	sb->eps[ep->ep_index] = NULL;
+ }
+ 
+@@ -181,6 +182,11 @@ xhci_sideband_add_endpoint(struct xhci_sideband *sb,
+ 	if (sb->eps[ep_index] || ep->sideband)
+ 		return -EBUSY;
+ 
++	/*
++	 * The rings are mapped for the offload entity, so on kernels with pages
++	 * larger than a ring segment, give each segment a page of its own.
++	 */
++	ep->no_pool_alloc = PAGE_SIZE > TRB_SEGMENT_SIZE;
+ 	ep->sideband = sb;
+ 	sb->eps[ep_index] = ep;
+ 
+@@ -347,7 +353,8 @@ xhci_sideband_create_interrupter(struct xhci_sideband *sb, int num_seg,
+ 
+ 	sb->ir = xhci_create_secondary_interrupter(xhci_to_hcd(sb->xhci),
+ 						   num_seg, imod_interval,
+-						   intr_num);
++						   intr_num,
++						   PAGE_SIZE > TRB_SEGMENT_SIZE);
+ 	if (!sb->ir)
+ 		return -ENOMEM;
+ 
+diff --git a/drivers/usb/host/xhci.c b/drivers/usb/host/xhci.c
+index fc1b0a6b0429..64710df97697 100644
+--- a/drivers/usb/host/xhci.c
++++ b/drivers/usb/host/xhci.c
+@@ -4106,6 +4106,7 @@ static int xhci_discover_or_reset_device(struct usb_hcd *hcd,
+  */
+ static void xhci_free_dev(struct usb_hcd *hcd, struct usb_device *udev)
+ {
++	struct xhci_ring *no_pool_rings[EP_CTX_PER_DEV] = {};
+ 	struct xhci_hcd *xhci = hcd_to_xhci(hcd);
+ 	struct xhci_virt_device *virt_dev;
+ 	struct xhci_slot_ctx *slot_ctx;
+@@ -4138,9 +4139,21 @@ static void xhci_free_dev(struct usb_hcd *hcd, struct usb_device *udev)
+ 	xhci_disable_slot(xhci, udev->slot_id);
+ 
+ 	spin_lock_irqsave(&xhci->lock, flags);
++	/*
++	 * Rings not allocated from the segment pool are freed with
++	 * dma_free_coherent(), which can't be called with interrupts disabled.
++	 */
++	for (i = 0; i < EP_CTX_PER_DEV; i++) {
++		if (virt_dev->eps[i].ring && virt_dev->eps[i].ring->no_pool_alloc) {
++			no_pool_rings[i] = virt_dev->eps[i].ring;
++			virt_dev->eps[i].ring = NULL;
++		}
++	}
+ 	xhci_free_virt_device(xhci, virt_dev, udev->slot_id);
+ 	spin_unlock_irqrestore(&xhci->lock, flags);
+ 
++	for (i = 0; i < EP_CTX_PER_DEV; i++)
++		xhci_ring_free(xhci, no_pool_rings[i]);
+ }
+ 
+ int xhci_disable_slot(struct xhci_hcd *xhci, u32 slot_id)
+diff --git a/drivers/usb/host/xhci.h b/drivers/usb/host/xhci.h
+index ec4bfeb4887c..7e5152862562 100644
+--- a/drivers/usb/host/xhci.h
++++ b/drivers/usb/host/xhci.h
+@@ -711,6 +711,7 @@ struct xhci_virt_ep {
+ 	bool			use_extended_tbc;
+ 	/* set if this endpoint is controlled via sideband access*/
+ 	struct xhci_sideband	*sideband;
++	bool			no_pool_alloc;
+ };
+ 
+ enum xhci_overhead_type {
+@@ -1382,6 +1383,7 @@ struct xhci_ring {
+ 	unsigned int		stream_id;
+ 	unsigned int		num_segs;
+ 	unsigned int		bounce_buf_len;
++	bool			no_pool_alloc;
+ 	enum xhci_ring_type	type;
+ 	u32			old_trb_comp_code;
+ 	struct radix_tree_root	*trb_address_map;
+@@ -1870,7 +1872,8 @@ void xhci_free_port_bw_ctx(struct xhci_hcd *xhci,
+ 		struct xhci_container_ctx *ctx);
+ struct xhci_interrupter *
+ xhci_create_secondary_interrupter(struct usb_hcd *hcd, unsigned int segs,
+-				  u32 imod_interval, unsigned int intr_num);
++				  u32 imod_interval, unsigned int intr_num,
++				  bool no_pool_alloc);
+ void xhci_remove_secondary_interrupter(struct usb_hcd
+ 				       *hcd, struct xhci_interrupter *ir);
+ void xhci_skip_sec_intr_events(struct xhci_hcd *xhci,
+From patchwork Tue Nov 10 02:38:09 2026
+Content-Type: text/plain; charset="utf-8"
+MIME-Version: 1.0
+Content-Transfer-Encoding: 7bit
+X-Patchwork-Submitter: Wesley Cheng <wesley.cheng@oss.qualcomm.com>
+X-Patchwork-Id: 14966267
+Authentication-Results: smtp.subspace.kernel.org;
+ arc=none smtp.remote-ip=205.220.168.131
+ARC-Seal: i=1; d=subspace.kernel.org; s=arc20261015; a=rsa-sha256; cv=none;
+	t=1794278310;
+	b=xXTYphrsNpCD46TSSLebBYKkShoi1r3v5NZYzTjLuZcGjS4sqqKIT7fJvI+CTgMqJjP7
+	 5O4fPENTPRPfvtSH/bpmkZgoMP00I7qoVQ+zW47TO4exMi8bxvdiIkKbRGmtKSU1l2zcw
+	 pBkkLbDv9Kf652XXxhin6Lk5igxv+ul+obO9MwRy+474Tli3pro2qKkC0BKui0U2ygOj6
+	 W1w/bpEbT8g/TkZx7ZOHHEebdTzGjRJT5iwuogkcxMRA5s2CGXT1+fUb4rkoM4FAep+Vs
+	 g6wF8vnA5/HV6gH/1yZ4BoZCrpQ/1v/dLOOX3wAleXk2KY1MHKvoGOhg32nlavKstEg==
+ARC-Message-Signature: i=1; d=subspace.kernel.org; s=arc20261015;
+	a=rsa-sha256; c=relaxed/relaxed; t=1794278310;
+	h=DMARC-Filter:Received:DKIM-Signature:Received:Received:
+	 DKIM-Signature:X-Google-DKIM-Signature:X-Gm-Message-State:X-Gm-Gg:
+	 X-Received:X-Received:Received:From:Date:Subject:MIME-Version:
+	 Content-Type:Content-Transfer-Encoding:Message-Id:References:
+	 In-Reply-To:To:Cc:X-Mailer:X-Proofpoint-GUID:X-Proofpoint-ORIG-GUID:
+	 X-Authority-Analysis:X-Proofpoint-Spam-Info:
+	 X-Proofpoint-Spam-Details-Enc:X-Proofpoint-Virus-Version:
+	 X-Proofpoint-Spam-Details;
+	bh=stltSYmpgFlH5VfX8J5Rh+P03iEP/0vSu7qCZdvfsXg=;
+	b=M75bbuE6Gja4eG/rzTLVzJNpwiBn3W5tdk4xAubxq0jYI35M3wkXRj6QaM66Q6VUbk9h
+	 spPrcNg6bQR9T9DWQ5D7Knh/NM4N1FiNZpserilpComybpbZXIw4v0IANWo2+p5BFGhwQ
+	 gY0QQL/Z1228CiZBo7DaqvQ7KdmMUsuepeCcinwOGFeuGtV46eUBBv69Cl0XsrM9Dh5W5
+	 xWuxRFTWWnGta+W24/AlIwsf/zKth0mXE+O0TmfAr/tRdIo+2gFuZkFHd8Drh7FV74UTG
+	 biOvUIYo5voUyf661PVYAtTH/uHIQcmOCCaVhD/Ql27MpM9Om8OL9Id4qccbu2lHCxQ==
+ARC-Authentication-Results: i=1; smtp.subspace.kernel.org;
+	dmarc=pass header.from=oss.qualcomm.com;
+	spf=pass smtp.mailfrom=oss.qualcomm.com;
+	dkim=pass header.d=qualcomm.com header.i=@qualcomm.com header.a=rsa-sha256
+ header.s=qcppdkim1 header.b=nOaaIMre;
+	dkim=pass header.d=oss.qualcomm.com header.i=@oss.qualcomm.com
+ header.a=rsa-sha256 header.s=google header.b=K1B2ZIQa;
+	arc=none smtp.remote-ip=205.220.168.131
+Received: from mx0a-0031df01.pphosted.com (mx0a-0031df01.pphosted.com
+ [205.220.168.131])
+	(using TLSv1.3 with cipher TLS_AES_256_GCM_SHA384 (256/256 bits)
+	 key-exchange X25519 server-signature ECDSA (prime256v1) server-digest
+ SHA256)
+	(No client certificate requested)
+	by smtp.subspace.kernel.org (Postfix) with ESMTPS id 90755606A335
+	for <linux-usb@vger.kernel.org>; Tue, 10 Nov 2026 02:38:24 +0000 (UTC)
+DMARC-Filter: OpenDMARC Filter v1.4.2 smtp.subspace.kernel.org 90755606A335
+Authentication-Results: smtp.subspace.kernel.org;
+ dmarc=pass (p=none dis=none) header.from=oss.qualcomm.com
+Authentication-Results: smtp.subspace.kernel.org;
+ spf=pass smtp.mailfrom=oss.qualcomm.com
+Authentication-Results: smtp.subspace.kernel.org;
+	dkim=pass (2048-bit key) header.d=qualcomm.com header.i=@qualcomm.com
+ header.a=rsa-sha256 header.s=qcppdkim1 header.b=nOaaIMre;
+	dkim=pass (2048-bit key) header.d=oss.qualcomm.com header.i=@oss.qualcomm.com
+ header.a=rsa-sha256 header.s=google header.b=K1B2ZIQa
+Received: from pps.filterd (m0279866.ppops.net [127.0.0.1])
+	by mx0a-0031df01.pphosted.com (8.18.1.11/8.18.1.11) with ESMTP id
+ 6AA0iuZ3887633
+	for <linux-usb@vger.kernel.org>; Tue, 10 Nov 2026 02:38:24 GMT
+DKIM-Signature: v=1; a=rsa-sha256; c=relaxed/relaxed; d=qualcomm.com; h=
+	cc:content-transfer-encoding:content-type:date:from:in-reply-to
+	:message-id:mime-version:references:subject:to; s=qcppdkim1; bh=
+	stltSYmpgFlH5VfX8J5Rh+P03iEP/0vSu7qCZdvfsXg=; b=nOaaIMreXenSktBX
+	OcSYBfgGTOFWuyw8kdsaqXkNibG3utUUSeaHp0rh05Mk5m+ss1qJqkNoTqpDtnSM
+	sYbzYXQW1irRRoNNJPxT5b3Zhx/KhL7NsZefVZFqHpV+/6nC9bok3fxIYn7K4jzy
+	94qPDtHmSg99DcV2JjyzT6PXOoQRYmdtXdRorvvvOLXRzY0R3LyX9sKM4sj/voms
+	eKThNnvpxwaTaucO6Sj6dhQrqWn9ZHpJ/6f7HxSO2V/gH8OtIyc+I18r8I79+HCp
+	FO5A0SNvQysTzyElkbzig7UKK8gylpCNPCeCXhTw4ppb1JpgTgpkqzZ8zimDN5UI
+	3IikpA==
+Received: from mail-dl1-f71.google.com (mail-dl1-f71.google.com
+ [74.125.82.71])
+	by mx0a-0031df01.pphosted.com (PPS) with ESMTPS id 4hudcjb1tk-1
+	(version=TLSv1.3 cipher=TLS_AES_128_GCM_SHA256 bits=128 verify=NOT)
+	for <linux-usb@vger.kernel.org>; Tue, 10 Nov 2026 02:38:23 +0000 (GMT)
+Received: by mail-dl1-f71.google.com with SMTP id
+ a92af1059eb24-1aa0fb7f157so2378645c88.0
+        for <linux-usb@vger.kernel.org>; Mon, 09 Nov 2026 18:38:23 -0800 (PST)
+DKIM-Signature: v=1; a=rsa-sha256; c=relaxed/relaxed;
+        d=oss.qualcomm.com; s=google; t=1794278303; x=1794883103;
+ darn=vger.kernel.org;
+        h=cc:to:in-reply-to:references:message-id:content-transfer-encoding
+         :content-type:mime-version:subject:date:from:from:to:cc:subject:date
+         :message-id:reply-to:content-type;
+        bh=stltSYmpgFlH5VfX8J5Rh+P03iEP/0vSu7qCZdvfsXg=;
+        b=K1B2ZIQaYWcuxU7VWgZhhXXKH0ilkcxvBwG/RlVOhWcYNTt+cFPFaQfRJZbrQXBcwo
+         D/LBLbHnv5iNK+Ru4GNjAumk2X7zGU8FAXUU+uJLCDysf/1Xmf+RnU1J18dGhfU/SI7L
+         5il4+ApjMG/JWU2toM7yMKTRYgpPjT98+/qDuE8d7iM628T5/0xAp0QP2RSixG4vBYyt
+         +KN6VR145N4oeZQtynt5z3U3dHMmXXIr+O+58E9nVw6R4LNDiNP+WCT6K5GzAohMZU/u
+         9fApDAomnoMtsma9q0SDmg6gpzfru3zWfHFvf6cTgEdeXuYOgY2EUE+oaP7y901tw8Uf
+         Pxzg==
+X-Google-DKIM-Signature: v=1; a=rsa-sha256; c=relaxed/relaxed;
+        d=1e100.net; s=20260707; t=1794278303; x=1794883103;
+        h=cc:to:in-reply-to:references:message-id:content-transfer-encoding
+         :content-type:mime-version:subject:date:from:x-gm-gg
+         :x-gm-message-state:from:to:cc:subject:date:message-id:reply-to
+         :content-type;
+        bh=stltSYmpgFlH5VfX8J5Rh+P03iEP/0vSu7qCZdvfsXg=;
+        b=W6gS4DqG5ngBxQwJtghGAW9Z8HEHIyZ4Dyq/3p6qyPPdR/0OndBOzJf80I0QAYkPpL
+         iJ8oRZlkF78EsryX3i0beeIbvmHDrYeVM7biKQHCb5mcaOaN3P/OYuark729g2elgKWF
+         jVCZgz2VV/WEHyfUfh9AKXKZxEVGH1uzHZGuQq8U7mxSGusB+4LqTb+1Ul2Y3wlQ3IkI
+         74ILJp+IOa+d0iajQ4c8GAeEm3+Z4g2zNBciD6wcWykto8g9+2BpmKjgFrJGfXVzDN5R
+         Z+U4gLrvoeXNxTw1w9Z+3b9exGOBEgZO2/H5vKO5+hthn59AMQL5Yh97DaL/FQms/+wt
+         DtlA==
+X-Gm-Message-State: APuU4Z8DRfLBWbC9BBGivERwrbscx3ULYijkeG5g49/V1Djanck4OMhn
+	M7sORNgoS15rZ7PlRFsjN6y5icL65dg11ES+ZV7E//yyvUYek8fSyofPWokGVEH55G+Vkw3UYL4
+	/SJLhwEFo8oBBN4jqj2Dw0iT4Kv8qiMIk/dIDNDJjmGztpckqvTmiOzzrQ0NToa4=
+X-Gm-Gg: AYBFou1WiV800u9oPWuQz3mDnKilvV9O4Rnmk1JFjA+oxTs6nbYEXghK1UnIfp6UgCb
+	EnvcMTc+CIpI7iPwoLzMiDr4vWZAXOmJwGpEpxfkgaPW+HX9EKxYiC9dR2neBtm+Be0ObSBZtvW
+	2H9HbbCyCHZWv7hFMAGY7Lk8LWlDkqlFS4fgZONWlR3XSAlCzzUMFxqMscYKskd/tbW5wfCUoTm
+	9+/YuqdafOU+w54vFWWR/k+5OEfFRyOiGexsFj9Hmmp4m2gP6TiZmNiAb1LYliN+MNIpAG6Nf3k
+	xYuvLsEvSnlnKEWbpMnXTLtuQ5WFAhAi7H0oSNX74q6Q71fUeHdSjSedf9NIzP+bwC53CK0ufLj
+	2qZjCiBa2UTx/iefNZPCf7jX3LnWdZgh1swKEoh3uEWxwFk+s2P1dBZogE5TN3S89E4+MIHvU9q
+	owftoUqa8pu5MJ9XdFj35538R/
+X-Received: by 2002:a05:701b:2915:b0:1b2:60b2:96ff with SMTP id
+ a92af1059eb24-1b3b6038482mr1607906c88.38.1794278302787;
+        Mon, 09 Nov 2026 18:38:22 -0800 (PST)
+X-Received: by 2002:a05:701b:2915:b0:1b2:60b2:96ff with SMTP id
+ a92af1059eb24-1b3b6038482mr1607881c88.38.1794278302138;
+        Mon, 09 Nov 2026 18:38:22 -0800 (PST)
+Received: from hu-wcheng-lv.qualcomm.com (Global_NAT1.qualcomm.com.
+ [129.46.96.20])
+        by smtp.gmail.com with ESMTPSA id
+ 5a478bee46e88-375212e7d24sm3800183eec.22.2026.11.09.18.38.21
+        (version=TLS1_3 cipher=TLS_AES_256_GCM_SHA384 bits=256/256);
+        Mon, 09 Nov 2026 18:38:21 -0800 (PST)
+From: Wesley Cheng <wesley.cheng@oss.qualcomm.com>
+Date: Mon, 09 Nov 2026 18:38:09 -0800
+Subject: [PATCH v6 3/4] ALSA: usb-audio: qcom: tag sideband endpoints
+ before ring allocation
+X-Mailing-List: linux-usb@vger.kernel.org
+List-Id: <linux-usb.vger.kernel.org>
+List-Post: <mailto:linux-usb@vger.kernel.org>
+List-Help: <mailto:linux-usb+help@vger.kernel.org>
+List-Subscribe: <mailto:linux-usb+subscribe@vger.kernel.org>
+List-Unsubscribe: <mailto:linux-usb+unsubscribe@vger.kernel.org>
+List-Owner: <mailto:linux-usb+owner@vger.kernel.org>
+Precedence: list
+MIME-Version: 1.0
+Message-Id: <20261109-16k_offload_v1_b4-v6-3-858c6e0e007d@oss.qualcomm.com>
+References: <20261109-16k_offload_v1_b4-v6-0-858c6e0e007d@oss.qualcomm.com>
+In-Reply-To: <20261109-16k_offload_v1_b4-v6-0-858c6e0e007d@oss.qualcomm.com>
+To: Mathias Nyman <mathias.nyman@intel.com>,
+        Greg Kroah-Hartman <gregkh@linuxfoundation.org>,
+        Jaroslav Kysela <perex@perex.cz>, Takashi Iwai <tiwai@suse.com>,
+        Michal Pecio <michal.pecio@gmail.com>
+Cc: linux-usb@vger.kernel.org, linux-kernel@vger.kernel.org,
+        linux-sound@vger.kernel.org,
+        Wesley Cheng <wesley.cheng@oss.qualcomm.com>
+X-Mailer: b4 0.13.0
+X-Proofpoint-GUID: ws600BtI1tAXwydmi75BW_LbmdGIdist
+X-Proofpoint-ORIG-GUID: ws600BtI1tAXwydmi75BW_LbmdGIdist
+X-Authority-Analysis: v=2.4 cv=au0nmiZV c=1 sm=1 tr=0 ts=6af2839f cx=c_pps
+ a=JYo30EpNSr/tUYqK9jHPoA==:117 a=ouPCqIW2jiPt+lZRy3xVPw==:17
+ a=IkcTkHD0fZMA:10 a=zJRp6_cAMcgA:10 a=s4-Qcg_JpJYA:10
+ a=VkNPw1HP01LnGYTKEx00:22 a=u7WPNUs3qKkmUXheDGA7:22 a=YMgV9FUhrdKAYTUUvYB2:22
+ a=EUspDBNiAAAA:8 a=qIinn66zJS-xtNAvlrIA:9 a=QEXdDO2ut3YA:10
+ a=Fk4IpSoW4aLDllm1B1p-:22
+X-Proofpoint-Spam-Info: AW1haW4tMjYxMTEwMDAxMCBTYWx0ZWRfX7BlKllebzDmc
+ zoi6JMTHg330bDyPKdmz30sLeQil51GjIaLENujOtP45brEtyxgY4U4BCAaMsQ9/EEDCwEeiZ8a
+ cB9RvXP/JKALLRwgyjIf5cRJ6//eCSo=
+X-Proofpoint-Spam-Details-Enc: AW1haW4tMjYxMTEwMDAxMCBTYWx0ZWRfXz0MDMQn3oxxI
+ t7msVSBNqcfh3VkLwW3IIFIsCXmGR1giZZHxJlFYXNvp+Azi7LTCchu/q2irmFv3lX9lGUhGM++
+ 3eHzBfQLRALrvsmbO1FoUNHUvTkPu25yX3wOMAOhIpRLB/j+Lghhb3clVRo8wyg/X+nC7RNWnn/
+ FM8/RILfbMwAg4WP8mKedJVisoyvTsHgko8Un4luHJm8UcJpOGLG7w8KgDcHBiNTVpRlkJEaVri
+ jvsRflG6jnQa6vcvC1ECUbAILFGw/wsW2EN+HFNmyR4tivxiGfXvk3ztGUgaRu617UjfEDN/p/f
+ w7oMJ6mFJ17tsL0Q4TTGA+LNhtnccsWKydukWYfMnhNPYzDVBU9iUp1lk4cNNIJ9m+4fB3Jix5+
+ 93EnHer1rDCF095YctvMAqOGUBtNHQjDts07MuVfU1G4avUL5WRN46UFrjazMgFNw1K4jo47Qwj
+ cJ4G6HWvOmiXaa+rAJg==
+X-Proofpoint-Virus-Version: vendor=baseguard
+ engine=ICAP:2.0.293,Aquarius:18.0.1176,Hydra:6.1.138,FMLib:17.12.100.49
+ definitions=2026-11-10_01,2026-11-06_01,2025-10-01_01
+X-Proofpoint-Spam-Details: rule=outbound_notspam policy=outbound score=0
+ spamscore=0 adultscore=0 suspectscore=0 bulkscore=0 impostorscore=0
+ phishscore=0 clxscore=1015 malwarescore=0 priorityscore=1501
+ lowpriorityscore=0 classifier=typeunknown authscore=0 authtc= authcc=
+ route=outbound adjust=0 reason=mlx scancount=1 engine=8.22.0-2611040001
+ definitions=main-2611100010
+
+On kernels with a PAGE_SIZE larger than TRB_SEGMENT_SIZE,
+xhci_endpoint_init() allocates the ring segments of endpoints that have
+already been tagged via xhci_sideband_add_endpoint() with
+dma_alloc_coherent() instead of from the shared xhci->segment_pool, so
+the buffer reported to the ADSP over QMI is guaranteed to come from a
+page of its own.
+
+xhci_sideband_add_endpoint() must therefore run before the endpoint's
+transfer ring is first allocated (i.e. before snd_usb_endpoint_prepare()
+triggers xhci_endpoint_init()) for that allocation to apply. Move the
+xhci_sideband_add_endpoint() calls out of uaudio_endpoint_setup() and
+into enable_audio_stream(), before snd_usb_endpoint_prepare() is called
+for the data and sync endpoints, and unwind them on the new error paths.
+
+Now that its only caller tags the endpoint before the ring exists, have
+xhci_sideband_add_endpoint() return -EBUSY if the endpoint already has a
+transfer ring, so a sideband client that adds the endpoint too late gets
+an error instead of a ring that silently came from the shared pool.
+
+At that point in the setup sequence dev->ep_in[]/ep_out[] are not yet
+populated, since the endpoint's altsetting has not been activated, so
+usb_pipe_endpoint() cannot be used to find the usb_host_endpoint. Add
+uaudio_find_host_endpoint(), which resolves it directly from the
+interface's altsetting descriptor table instead.
+
+Assisted-by: Claude:claude-opus-5-5
+Signed-off-by: Wesley Cheng <wesley.cheng@oss.qualcomm.com>
+---
+ drivers/usb/host/xhci-sideband.c  |   4 +-
+ sound/usb/qcom/qc_audio_offload.c | 158 ++++++++++++++++++++++++++++----------
+ 2 files changed, 119 insertions(+), 43 deletions(-)
+
+diff --git a/drivers/usb/host/xhci-sideband.c b/drivers/usb/host/xhci-sideband.c
+index a88698b085c7..7c3a2daef5ce 100644
+--- a/drivers/usb/host/xhci-sideband.c
++++ b/drivers/usb/host/xhci-sideband.c
+@@ -151,6 +151,8 @@ EXPORT_SYMBOL_GPL(xhci_sideband_notify_ep_ring_free);
+  * After an endpoint is added the sideband client can get the endpoint transfer
+  * ring buffer by calling xhci_sideband_endpoint_buffer()
+  *
++ * The endpoint must be added before its transfer ring is allocated.
++ *
+  * Return: 0 on success, negative error otherwise.
+  */
+ int
+@@ -179,7 +181,7 @@ xhci_sideband_add_endpoint(struct xhci_sideband *sb,
+ 	 * and let this function add the endpoint and allocate the ring buffer
+ 	 * with the smallest common DMA mask
+ 	 */
+-	if (sb->eps[ep_index] || ep->sideband)
++	if (sb->eps[ep_index] || ep->sideband || ep->ring || ep->new_ring)
+ 		return -EBUSY;
+ 
+ 	/*
+diff --git a/sound/usb/qcom/qc_audio_offload.c b/sound/usb/qcom/qc_audio_offload.c
+index e4bfd43a2488..c8edc48cb80e 100644
+--- a/sound/usb/qcom/qc_audio_offload.c
++++ b/sound/usb/qcom/qc_audio_offload.c
+@@ -941,6 +941,40 @@ static void uaudio_dev_release(struct kref *kref)
+ 	wake_up(&dev->disconnect_wq);
+ }
+ 
++/**
++ * uaudio_find_host_endpoint() - look up usb_host_endpoint for a snd_usb_endpoint
++ * @subs: usb substream owning the target snd_usb_endpoint
++ * @endpoint: sync or data snd_usb_endpoint to resolve
++ *
++ * usb_pipe_endpoint() resolves via dev->ep_in[]/ep_out[], which are only
++ * populated after usb_set_interface() activates the endpoint's altsetting.
++ * Look the endpoint up directly in that altsetting before preparation instead.
++ *
++ * Return: matching usb_host_endpoint, or NULL if not found.
++ */
++static struct usb_host_endpoint *
++uaudio_find_host_endpoint(struct snd_usb_substream *subs,
++			  struct snd_usb_endpoint *endpoint)
++{
++	struct usb_host_interface *alt;
++	struct usb_interface *iface;
++	int i;
++
++	iface = usb_ifnum_to_if(subs->dev, endpoint->iface);
++	if (!iface)
++		return NULL;
++
++	alt = usb_altnum_to_altsetting(iface, endpoint->altsetting);
++	if (!alt)
++		return NULL;
++
++	for (i = 0; i < alt->desc.bNumEndpoints; i++)
++		if (alt->endpoint[i].desc.bEndpointAddress == endpoint->ep_num)
++			return &alt->endpoint[i];
++
++	return NULL;
++}
++
+ /**
+  * enable_audio_stream() - enable usb snd endpoints
+  * @subs: usb substream
+@@ -948,6 +982,7 @@ static void uaudio_dev_release(struct kref *kref)
+  * @channels: number of channels
+  * @cur_rate: sample rate
+  * @datainterval: interval
++ * @card_num: uadev index
+  *
+  * Opens all USB SND endpoints used for the data interface.  This will increment
+  * the USB SND endpoint's opened count.  Requests to keep the interface resumed
+@@ -958,8 +993,9 @@ static void uaudio_dev_release(struct kref *kref)
+ static int enable_audio_stream(struct snd_usb_substream *subs,
+ 			       snd_pcm_format_t pcm_format,
+ 			       unsigned int channels, unsigned int cur_rate,
+-			       int datainterval)
++			       int datainterval, unsigned int card_num)
+ {
++	struct usb_host_endpoint *data_ep = NULL, *sync_ep = NULL;
+ 	struct snd_pcm_hw_params params;
+ 	struct snd_usb_audio *chip;
+ 	struct snd_interval *i;
+@@ -987,42 +1023,75 @@ static int enable_audio_stream(struct snd_usb_substream *subs,
+ 	snd_usb_autoresume(chip);
+ 
+ 	ret = snd_usb_hw_params(subs, &params);
+-	if (ret < 0)
+-		goto put_suspend;
++	if (ret < 0) {
++		snd_usb_autosuspend(chip);
++		return ret;
++	}
++
++	CLASS(snd_usb_lock, pm)(chip);
++	if (pm.err < 0) {
++		ret = pm.err;
++		goto detach_ep;
++	}
++
++	data_ep = uaudio_find_host_endpoint(subs, subs->data_endpoint);
++	if (!data_ep) {
++		dev_err(&subs->dev->dev, "data ep # %d not found\n",
++			subs->data_endpoint->ep_num);
++		ret = -ENODEV;
++		goto detach_ep;
++	}
++
++	ret = xhci_sideband_add_endpoint(uadev[card_num].sb, data_ep);
++	if (ret < 0) {
++		dev_err(&subs->dev->dev,
++			"failed to add data ep to sideband: %d\n", ret);
++		goto detach_ep;
++	}
+ 
+-	if (!atomic_read(&chip->shutdown)) {
+-		CLASS(snd_usb_lock, pm)(chip);
+-		if (pm.err < 0) {
+-			ret = pm.err;
+-			goto detach_ep;
++	if (subs->sync_endpoint) {
++		sync_ep = uaudio_find_host_endpoint(subs, subs->sync_endpoint);
++		if (!sync_ep) {
++			dev_err(&subs->dev->dev, "sync ep # %d not found\n",
++				subs->sync_endpoint->ep_num);
++			ret = -ENODEV;
++			goto remove_data_ep;
+ 		}
+ 
+-		if (subs->sync_endpoint) {
+-			ret = snd_usb_endpoint_prepare(chip, subs->sync_endpoint);
+-			if (ret < 0)
+-				goto detach_ep;
++		ret = xhci_sideband_add_endpoint(uadev[card_num].sb, sync_ep);
++		if (ret < 0) {
++			dev_err(&subs->dev->dev,
++				"failed to add sync ep to sideband: %d\n", ret);
++			goto remove_data_ep;
+ 		}
+ 
+-		ret = snd_usb_endpoint_prepare(chip, subs->data_endpoint);
++		ret = snd_usb_endpoint_prepare(chip, subs->sync_endpoint);
+ 		if (ret < 0)
+-			goto detach_ep;
+-
+-		dev_dbg(uaudio_qdev->data->dev,
+-			"selected %s iface:%d altsetting:%d datainterval:%dus\n",
+-			subs->direction ? "capture" : "playback",
+-			subs->cur_audiofmt->iface, subs->cur_audiofmt->altsetting,
+-			(1 << subs->cur_audiofmt->datainterval) *
+-			(subs->dev->speed >= USB_SPEED_HIGH ?
+-			BUS_INTERVAL_HIGHSPEED_AND_ABOVE :
+-			BUS_INTERVAL_FULL_SPEED));
++			goto remove_sync_ep;
+ 	}
+ 
++	ret = snd_usb_endpoint_prepare(chip, subs->data_endpoint);
++	if (ret < 0)
++		goto remove_sync_ep;
++
++	dev_dbg(uaudio_qdev->data->dev,
++		"selected %s iface:%d altsetting:%d datainterval:%dus\n",
++		subs->direction ? "capture" : "playback",
++		subs->cur_audiofmt->iface, subs->cur_audiofmt->altsetting,
++		(1 << subs->cur_audiofmt->datainterval) *
++		(subs->dev->speed >= USB_SPEED_HIGH ?
++		BUS_INTERVAL_HIGHSPEED_AND_ABOVE :
++		BUS_INTERVAL_FULL_SPEED));
++
+ 	return 0;
+ 
++remove_sync_ep:
++	if (sync_ep)
++		xhci_sideband_remove_endpoint(uadev[card_num].sb, sync_ep);
++remove_data_ep:
++	xhci_sideband_remove_endpoint(uadev[card_num].sb, data_ep);
+ detach_ep:
+ 	snd_usb_hw_free(subs);
+-
+-put_suspend:
+ 	snd_usb_autosuspend(chip);
+ 
+ 	return ret;
+@@ -1140,20 +1209,12 @@ uaudio_endpoint_setup(struct snd_usb_substream *subs,
+ 
+ 	memcpy(ep_desc, &ep->desc, sizeof(ep->desc));
+ 
+-	ret = xhci_sideband_add_endpoint(uadev[card_num].sb, ep);
+-	if (ret < 0) {
+-		dev_err(&subs->dev->dev,
+-			"failed to add data ep to sec intr: %d\n", ret);
+-		ret = -ENODEV;
+-		goto exit;
+-	}
+-
+ 	sgt = xhci_sideband_get_endpoint_buffer(uadev[card_num].sb, ep);
+ 	if (!sgt) {
+ 		dev_err(&subs->dev->dev,
+ 			"failed to get data ep ring address: %d\n", ret);
+ 		ret = -ENODEV;
+-		goto remove_ep;
++		goto exit;
+ 	}
+ 
+ 	pg = sg_page(sgt->sgl);
+@@ -1177,8 +1238,6 @@ uaudio_endpoint_setup(struct snd_usb_substream *subs,
+ 
+ clear_pa:
+ 	mem_info->dma = 0;
+-remove_ep:
+-	xhci_sideband_remove_endpoint(uadev[card_num].sb, ep);
+ exit:
+ 	return ret;
+ }
+@@ -1519,14 +1578,10 @@ static int prepare_qmi_response(struct snd_usb_substream *subs,
+ 		uaudio_iommu_unmap(MEM_XFER_RING,
+ 				   IOVA_MASK(resp->xhci_mem_info.tr_sync.iova),
+ 				   PAGE_SIZE, PAGE_SIZE);
+-		xhci_sideband_remove_endpoint(uadev[card_num].sb,
+-			usb_pipe_endpoint(subs->dev, subs->sync_endpoint->pipe));
+ 	}
+ drop_data_ep:
+ 	uaudio_iommu_unmap(MEM_XFER_RING, IOVA_MASK(resp->xhci_mem_info.tr_data.iova),
+ 			   PAGE_SIZE, PAGE_SIZE);
+-	xhci_sideband_remove_endpoint(uadev[card_num].sb,
+-			usb_pipe_endpoint(subs->dev, subs->data_endpoint->pipe));
+ 
+ 	return ret;
+ }
+@@ -1637,11 +1692,30 @@ static void handle_uaudio_stream_req(struct qmi_handle *handle,
+ 		ret = enable_audio_stream(subs,
+ 					  map_pcm_format(req_msg->audio_format),
+ 					  req_msg->number_of_ch, req_msg->bit_rate,
+-					  datainterval);
++					  datainterval, pcm_card_num);
+ 
+-		if (!ret)
++		if (!ret) {
+ 			ret = prepare_qmi_response(subs, req_msg, &resp,
+ 						   info_idx);
++			if (ret < 0) {
++				struct xhci_sideband *sb = uadev[pcm_card_num].sb;
++
++				if (subs->sync_endpoint) {
++					ep = usb_pipe_endpoint(subs->dev,
++							       subs->sync_endpoint->pipe);
++					if (ep)
++						xhci_sideband_remove_endpoint(sb, ep);
++				}
++
++				ep = usb_pipe_endpoint(subs->dev,
++						       subs->data_endpoint->pipe);
++				if (ep)
++					xhci_sideband_remove_endpoint(sb, ep);
++
++				disable_audio_stream(subs);
++			}
++		}
++
+ 		if (ret < 0) {
+ 			guard(mutex)(&chip->mutex);
+ 			subs->opened = 0;
+From patchwork Tue Nov 10 02:38:10 2026
+Content-Type: text/plain; charset="utf-8"
+MIME-Version: 1.0
+Content-Transfer-Encoding: 7bit
+X-Patchwork-Submitter: Wesley Cheng <wesley.cheng@oss.qualcomm.com>
+X-Patchwork-Id: 14966268
+Authentication-Results: smtp.subspace.kernel.org;
+ arc=none smtp.remote-ip=205.220.168.131
+ARC-Seal: i=1; d=subspace.kernel.org; s=arc20261015; a=rsa-sha256; cv=none;
+	t=1794278310;
+	b=MbHYYwaeIpskORmXCcU7ze1rQSvo/HLMOQaU7s0Z9jURZ6yMeJVzzAm0IBxZ0pK4lt+H
+	 8DaOgZiCbi93NNNu+V/8GcU6YYE/+WSdSy8rQcD4FJx5rRffrf1jTad4AG1FAf9jhSF4U
+	 c1ymdC+OxdrKAyH0nYaAj2157sEtNpPOu/N3dtZHs3ZBpH88N8RhQBLOJOs2+D137Qx69
+	 AwnCUqZeBLhyl9jSB8JRMnBjzmttu1TOnaj1zWYWsw6jjDiIb8Xy5e5HLIkZ0GpTzgPW3
+	 f03pPB9TLz00R9vZaJCKkP9MA18mwxq+9pJ8etwfGv63ylDIRQBdiyFj2Nuu+zjSwQw==
+ARC-Message-Signature: i=1; d=subspace.kernel.org; s=arc20261015;
+	a=rsa-sha256; c=relaxed/relaxed; t=1794278310;
+	h=DMARC-Filter:Received:DKIM-Signature:Received:Received:
+	 DKIM-Signature:X-Google-DKIM-Signature:X-Gm-Message-State:X-Gm-Gg:
+	 X-Received:X-Received:Received:From:Date:Subject:MIME-Version:
+	 Content-Type:Content-Transfer-Encoding:Message-Id:References:
+	 In-Reply-To:To:Cc:X-Mailer:X-Proofpoint-GUID:X-Proofpoint-ORIG-GUID:
+	 X-Authority-Analysis:X-Proofpoint-Spam-Info:
+	 X-Proofpoint-Spam-Details-Enc:X-Proofpoint-Virus-Version:
+	 X-Proofpoint-Spam-Details;
+	bh=b86qYYRcrnFdnq6dKOOQoOxFVWg06uJ1Hxs0bUrUiVM=;
+	b=wZ2POt3AzmkIDzNGPQzvm3goAyGFJgR3odGc49d2F9mH1Tgp/Y4iQlO0itsZanZG6Jyq
+	 GwXdjkGOR0Z6YwMkgLpkz8uuo7TB7bI8kDcmaQo++QHYLJbwyPRmnVyCTzIfV49RUohiI
+	 Z+fYUWX0BE6mtHOHTCL2LHh6qNxHyM9nTh1FNvTHOfoJdD2oNChgB/Gf6d/3lNQiMtegN
+	 WSix0KQhDVQIsN2iypJGDhV+C/0mxs1Kqm0apgLmMxlyddlq6wDR+vSJ0Sh5gf9aINaUQ
+	 EH+SwY2nUO0jbT/jc2U03aVPJIEUBq1uMXvcfm/0s+ANZxE3BMKaMER4SjZjv+C/x+Q==
+ARC-Authentication-Results: i=1; smtp.subspace.kernel.org;
+	dmarc=pass header.from=oss.qualcomm.com;
+	spf=pass smtp.mailfrom=oss.qualcomm.com;
+	dkim=pass header.d=qualcomm.com header.i=@qualcomm.com header.a=rsa-sha256
+ header.s=qcppdkim1 header.b=UNZBWYbk;
+	dkim=pass header.d=oss.qualcomm.com header.i=@oss.qualcomm.com
+ header.a=rsa-sha256 header.s=google header.b=V8+5CHSL;
+	arc=none smtp.remote-ip=205.220.168.131
+Received: from mx0a-0031df01.pphosted.com (mx0a-0031df01.pphosted.com
+ [205.220.168.131])
+	(using TLSv1.3 with cipher TLS_AES_256_GCM_SHA384 (256/256 bits)
+	 key-exchange X25519 server-signature ECDSA (prime256v1) server-digest
+ SHA256)
+	(No client certificate requested)
+	by smtp.subspace.kernel.org (Postfix) with ESMTPS id 3624060A2613
+	for <linux-usb@vger.kernel.org>; Tue, 10 Nov 2026 02:38:30 +0000 (UTC)
+DMARC-Filter: OpenDMARC Filter v1.4.2 smtp.subspace.kernel.org 3624060A2613
+Authentication-Results: smtp.subspace.kernel.org;
+ dmarc=pass (p=none dis=none) header.from=oss.qualcomm.com
+Authentication-Results: smtp.subspace.kernel.org;
+ spf=pass smtp.mailfrom=oss.qualcomm.com
+Authentication-Results: smtp.subspace.kernel.org;
+	dkim=pass (2048-bit key) header.d=qualcomm.com header.i=@qualcomm.com
+ header.a=rsa-sha256 header.s=qcppdkim1 header.b=UNZBWYbk;
+	dkim=pass (2048-bit key) header.d=oss.qualcomm.com header.i=@oss.qualcomm.com
+ header.a=rsa-sha256 header.s=google header.b=V8+5CHSL
+Received: from pps.filterd (m0279866.ppops.net [127.0.0.1])
+	by mx0a-0031df01.pphosted.com (8.18.1.11/8.18.1.11) with ESMTP id
+ 6AA0iqmx887504
+	for <linux-usb@vger.kernel.org>; Tue, 10 Nov 2026 02:38:24 GMT
+DKIM-Signature: v=1; a=rsa-sha256; c=relaxed/relaxed; d=qualcomm.com; h=
+	cc:content-transfer-encoding:content-type:date:from:in-reply-to
+	:message-id:mime-version:references:subject:to; s=qcppdkim1; bh=
+	b86qYYRcrnFdnq6dKOOQoOxFVWg06uJ1Hxs0bUrUiVM=; b=UNZBWYbkZ/bCaY+b
+	DdK5+ccuHtDr76rrcGLbWo36jblf4x1Lo0lpf0lgXr67yBP5EEg/YuJnZomGJ7vv
+	UvgcBMFMwvya/5i+l3kfrRmgld7j5948MHyfBxJrcGNSfkoMiHEAU7Ev/1Wy+IEv
+	97rAbmJQOEfGsM0F3lGoK4MGyMqGUxLp1P+fV0SjMGYP+N6X5Dh0vXSTCT1G9DL3
+	seyTMxatJkgbd3OdKHbSYF+TnkurgvtF/wE8XOJFiDKfhGOMArB8fV6gDp1AIOyV
+	ZzmqRMNi/pafU1y10HxixLOkE2JctUmAsqzyiEbxZI/q2hhry7gyKDFoVAq65hKe
+	LBdT2Q==
+Received: from mail-dy1-f198.google.com (mail-dy1-f198.google.com
+ [74.125.82.198])
+	by mx0a-0031df01.pphosted.com (PPS) with ESMTPS id 4hudcjb1ts-1
+	(version=TLSv1.3 cipher=TLS_AES_128_GCM_SHA256 bits=128 verify=NOT)
+	for <linux-usb@vger.kernel.org>; Tue, 10 Nov 2026 02:38:24 +0000 (GMT)
+Received: by mail-dy1-f198.google.com with SMTP id
+ 5a478bee46e88-36de26cb4b3so1971134eec.1
+        for <linux-usb@vger.kernel.org>; Mon, 09 Nov 2026 18:38:24 -0800 (PST)
+DKIM-Signature: v=1; a=rsa-sha256; c=relaxed/relaxed;
+        d=oss.qualcomm.com; s=google; t=1794278304; x=1794883104;
+ darn=vger.kernel.org;
+        h=cc:to:in-reply-to:references:message-id:content-transfer-encoding
+         :content-type:mime-version:subject:date:from:from:to:cc:subject:date
+         :message-id:reply-to:content-type;
+        bh=b86qYYRcrnFdnq6dKOOQoOxFVWg06uJ1Hxs0bUrUiVM=;
+        b=V8+5CHSL6L3f7WCykWHwMhjzkJCOzo3Gh+kpKOKphiNTfuf8RHz4xinaSvz0jX6we/
+         vSbLkT8T3fKeIR4vKiTyaa4DqEFKZW/5we96S6lyt7QW7ksJhy1/Je7L/6V+lOg/MJtS
+         Ib1Jbr07JfDiXfcdjTj5VfvEE6/FBAP/qzH/AJjqLkmFuiF+KQSI6dvkL72TJQ0KS4A7
+         CP2I/kWJ3KTyO+ERTi6QTDuRjrix4I0AxPXqmQwXCJLfkesLdycTGLk24G2Th5pyQyMl
+         3tRhMgsV45XW49Whrm9PziScKF5Pp9rtON1GTBXEbeVnC1yt0XCRKMip4GbQj3DOR5DD
+         3Kfw==
+X-Google-DKIM-Signature: v=1; a=rsa-sha256; c=relaxed/relaxed;
+        d=1e100.net; s=20260707; t=1794278304; x=1794883104;
+        h=cc:to:in-reply-to:references:message-id:content-transfer-encoding
+         :content-type:mime-version:subject:date:from:x-gm-gg
+         :x-gm-message-state:from:to:cc:subject:date:message-id:reply-to
+         :content-type;
+        bh=b86qYYRcrnFdnq6dKOOQoOxFVWg06uJ1Hxs0bUrUiVM=;
+        b=IehDUcht2JT0qyoEjlw20WvKOPxdB24d0jkzaye1Yy62FtxUSuLRt7BcPzMTBcw9W+
+         6bvoAnhiOEdBl7yrKoQFWtL0qoy9+gig3ldZAPNrAgAyFEgAcywJ5zERZvJSrDagarr7
+         ldpHw1wMVha6Sa600HZ//XupD77t5vg0fmNSyuTq97u3s4fiVIkmieD7gDCXX0NSgSVL
+         MhvjJCI3ZnGmYJTZV4Ijan+ecMIA+8q0zwFjZ5ZDftrU4Rh4/DBQrcowTNkVHiGzIdSd
+         DvBjOktQ3bOoxbOXFJ5ItCmy1i28O0IjJXDRHQ0415JNo4WWafvg6jZblt9vSke6ULun
+         8ZJg==
+X-Gm-Message-State: APuU4Z9oCq/ExKESaFeHvUDWQivAwfuLeR+rXar1cuDx4HIMz0Jj2QBx
+	QV5X+pBbflO3CS/R3ZtFwtpQ0xxreJLPXwd762alzVlG0yUgxi0xga7okk1rqpR60dGwBzNN/BL
+	T3/lGd8wq2ufrVgiUXzxPi6yxgiTrnSgAni0mw2UYVWtDJMiCACh4Ee65hOPYDhA=
+X-Gm-Gg: AYBFou2Dwwd+oXtK7OP66yDTrDGeVG/Lu4sYzR1rOaFeikhM1nnLpfswcP13uVwDhlS
+	5IQu8xfGA2ypbDycc3Uo3GhxzZka3I5yjySdDEkAOPD0gaPyImoXoz4Wzr9HbNrtYjHg9jfWAMN
+	iCMPNVyRy91GBiokJnjKhKeyqqPZMjNafReLi2SLmT8r1ERsrgfcH/SYgJjUYDxOKuYcYK2N3px
+	dbhfZkLigmUb87omYVVRZgHwU0v0c4sF1C2ZQ+y6I9OGJfWyId7RYAbsPwIag47fCJI/lqComo9
+	SHAJMdhtTZSbnqKcTHd8sfWNSOn3NS3i/89ymWUeTxSpGtmysNWJUc/xAKzk0JV6dd6WeuTUZjW
+	/7LX91NKh6ajW074F4rHALRQhtZUnPdJ2euII/XCr4tCMXrz2kjZ+/8NnWVgt6VjsKk9HAkh8Cm
+	n4XynZo33ID/reT62JOVZseuQo
+X-Received: by 2002:a05:7301:78c5:b0:36d:48e:82de with SMTP id
+ 5a478bee46e88-3751ee7bed0mr1382869eec.12.1794278303662;
+        Mon, 09 Nov 2026 18:38:23 -0800 (PST)
+X-Received: by 2002:a05:7301:78c5:b0:36d:48e:82de with SMTP id
+ 5a478bee46e88-3751ee7bed0mr1382834eec.12.1794278302908;
+        Mon, 09 Nov 2026 18:38:22 -0800 (PST)
+Received: from hu-wcheng-lv.qualcomm.com (Global_NAT1.qualcomm.com.
+ [129.46.96.20])
+        by smtp.gmail.com with ESMTPSA id
+ 5a478bee46e88-375212e7d24sm3800183eec.22.2026.11.09.18.38.22
+        (version=TLS1_3 cipher=TLS_AES_256_GCM_SHA384 bits=256/256);
+        Mon, 09 Nov 2026 18:38:22 -0800 (PST)
+From: Wesley Cheng <wesley.cheng@oss.qualcomm.com>
+Date: Mon, 09 Nov 2026 18:38:10 -0800
+Subject: [PATCH v6 4/4] ALSA: usb-audio: qcom: fix xfer ring IOMMU unmap on
+ 16K+ page kernels
+X-Mailing-List: linux-usb@vger.kernel.org
+List-Id: <linux-usb.vger.kernel.org>
+List-Post: <mailto:linux-usb@vger.kernel.org>
+List-Help: <mailto:linux-usb+help@vger.kernel.org>
+List-Subscribe: <mailto:linux-usb+subscribe@vger.kernel.org>
+List-Unsubscribe: <mailto:linux-usb+unsubscribe@vger.kernel.org>
+List-Owner: <mailto:linux-usb+owner@vger.kernel.org>
+Precedence: list
+MIME-Version: 1.0
+Message-Id: <20261109-16k_offload_v1_b4-v6-4-858c6e0e007d@oss.qualcomm.com>
+References: <20261109-16k_offload_v1_b4-v6-0-858c6e0e007d@oss.qualcomm.com>
+In-Reply-To: <20261109-16k_offload_v1_b4-v6-0-858c6e0e007d@oss.qualcomm.com>
+To: Mathias Nyman <mathias.nyman@intel.com>,
+        Greg Kroah-Hartman <gregkh@linuxfoundation.org>,
+        Jaroslav Kysela <perex@perex.cz>, Takashi Iwai <tiwai@suse.com>,
+        Michal Pecio <michal.pecio@gmail.com>
+Cc: linux-usb@vger.kernel.org, linux-kernel@vger.kernel.org,
+        linux-sound@vger.kernel.org,
+        Wesley Cheng <wesley.cheng@oss.qualcomm.com>
+X-Mailer: b4 0.13.0
+X-Proofpoint-GUID: 9_PRs46Uq3_4y9eRCAOugaobw4KHZFjo
+X-Proofpoint-ORIG-GUID: 9_PRs46Uq3_4y9eRCAOugaobw4KHZFjo
+X-Authority-Analysis: v=2.4 cv=au0nmiZV c=1 sm=1 tr=0 ts=6af283a0 cx=c_pps
+ a=wEP8DlPgTf/vqF+yE6f9lg==:117 a=ouPCqIW2jiPt+lZRy3xVPw==:17
+ a=IkcTkHD0fZMA:10 a=zJRp6_cAMcgA:10 a=s4-Qcg_JpJYA:10
+ a=VkNPw1HP01LnGYTKEx00:22 a=u7WPNUs3qKkmUXheDGA7:22 a=YMgV9FUhrdKAYTUUvYB2:22
+ a=EUspDBNiAAAA:8 a=2sccOLmyyyIGCYaHHw4A:9 a=QEXdDO2ut3YA:10
+ a=bBxd6f-gb0O0v-kibOvt:22
+X-Proofpoint-Spam-Info: AW1haW4tMjYxMTEwMDAxMCBTYWx0ZWRfX3OwPXCo24dvz
+ gO/5csAJ7BimfVU5NVSNLE7zIAXG3Y86Y/K4+JHdRu7dsIq9YJRaikhPUu/E5wUxH0nA2Sh3Nk5
+ QysaMzplruOaOaNyR6WX7VZbJg/PGmk=
+X-Proofpoint-Spam-Details-Enc: AW1haW4tMjYxMTEwMDAxMCBTYWx0ZWRfXxTeDGZXaG7pc
+ Ehbs6Km4g0iJfz6E8576xzH44e7IYfxftmdC7qGEYL6eUM0BZ6QWNwwuFYP2z+Nw+0kprD19f85
+ kYcijEuHxU/EDcKpAIPdP3RqzzM7PD2T/MFUoQZzbeHvJ+S37d8+sAjnHfQmEZvGHFYvFEHT09u
+ S8G244sCxKPC7vv1OxJ87MUdB6e026uRbgHq3czR5HMSdAjHm0JZAdjY+aQU+XNNOGtR55q+ZwP
+ 3UBdcT9uuX4yQQ9RMHTQJvNb0YUpIBQpl9IDZT7lwbYxSoN3y8Ew1ZffI8V8CCXgM66Y4Tum/4E
+ E0j6/y+IIfStPKraQgyqi0AGlqyExqCH3pc7d1a9MP1kPyNA+2ZSjhbr5FsTaBGl7MQKtbmJPOf
+ ru8q7OIHZooFC0IGpmiCnkE7H2y6dLvTjw0oTzRdz+Wbopm/W2cvVwNKeWS/+oNPjHeTfte9+mZ
+ wuMLaf4E5Iq/nRhTrew==
+X-Proofpoint-Virus-Version: vendor=baseguard
+ engine=ICAP:2.0.293,Aquarius:18.0.1176,Hydra:6.1.138,FMLib:17.12.100.49
+ definitions=2026-11-10_01,2026-11-06_01,2025-10-01_01
+X-Proofpoint-Spam-Details: rule=outbound_notspam policy=outbound score=0
+ spamscore=0 adultscore=0 suspectscore=0 bulkscore=0 impostorscore=0
+ phishscore=0 clxscore=1015 malwarescore=0 priorityscore=1501
+ lowpriorityscore=0 classifier=typeunknown authscore=0 authtc= authcc=
+ route=outbound adjust=0 reason=mlx scancount=1 engine=8.22.0-2611040001
+ definitions=main-2611100010
+
+TRB_SEGMENT_SIZE is hardcoded to 4096 bytes, but on kernels built with
+a larger PAGE_SIZE (e.g. 16K or 64K page arches) the IOMMU still maps
+and unmaps in units of PAGE_SIZE. The driver maps the page containing
+the ring segment, but reports the start of that page as the ring
+address and PAGE_SIZE as its size. This is only correct if the segment
+starts at offset 0 in its page.
+
+For both the transfer rings and the event ring, add that offset to the
+mapped iova before sending it to the ADSP over QMI, so the reported
+address points at the start of the segment rather than the start of
+its page. Also report the sg entry length (TRB_SEGMENT_SIZE) instead of
+PAGE_SIZE as the ring size. The offset is taken from the sg entry
+rather than from the ring's DMA address, because when xHCI is behind an
+IOMMU that address is an IOVA, and its low bits need not match the
+offset within the page.
+
+With the offset added, IOVA_MASK() on the reported iova no longer gives
+the page-aligned iova that was mapped. Have uaudio_endpoint_setup() pass
+back the mapped iova, and use it for the cached data/sync_xfer_ring_va
+and the drop_sync_ep/drop_data_ep unmaps.
+
+Assisted-by: Claude:claude-opus-5-5
+Signed-off-by: Wesley Cheng <wesley.cheng@oss.qualcomm.com>
+---
+ sound/usb/qcom/qc_audio_offload.c | 45 +++++++++++++++++++++++++--------------
+ 1 file changed, 29 insertions(+), 16 deletions(-)
+
+diff --git a/sound/usb/qcom/qc_audio_offload.c b/sound/usb/qcom/qc_audio_offload.c
+index c8edc48cb80e..65bf64c08b6e 100644
+--- a/sound/usb/qcom/qc_audio_offload.c
++++ b/sound/usb/qcom/qc_audio_offload.c
+@@ -1177,6 +1177,7 @@ static int uaudio_transfer_buffer_setup(struct snd_usb_substream *subs,
+  * @card_num: uadev index
+  * @mem_info: QMI response info
+  * @ep_desc: QMI ep desc response field
++ * @ring_iova: returns the iova the transfer ring page is mapped at
+  *
+  * Initialize the USB endpoint being used for a particular USB
+  * stream.  Will request XHCI sec intr to reserve the EP for
+@@ -1188,7 +1189,8 @@ static phys_addr_t
+ uaudio_endpoint_setup(struct snd_usb_substream *subs,
+ 		      struct snd_usb_endpoint *endpoint, int card_num,
+ 		      struct mem_info_v01 *mem_info,
+-		      struct usb_endpoint_descriptor_v01 *ep_desc)
++		      struct usb_endpoint_descriptor_v01 *ep_desc,
++		      unsigned long *ring_iova)
+ {
+ 	struct usb_host_endpoint *ep;
+ 	phys_addr_t tr_pa = 0;
+@@ -1196,6 +1198,8 @@ uaudio_endpoint_setup(struct snd_usb_substream *subs,
+ 	bool dma_coherent;
+ 	unsigned long iova;
+ 	struct page *pg;
++	unsigned int ring_size;
++	unsigned int ring_offset;
+ 	int ret = -ENODEV;
+ 
+ 	dma_coherent = dev_is_dma_coherent(subs->dev->bus->sysdev);
+@@ -1220,6 +1224,8 @@ uaudio_endpoint_setup(struct snd_usb_substream *subs,
+ 	pg = sg_page(sgt->sgl);
+ 	tr_pa = page_to_phys(pg);
+ 	mem_info->dma = sg_dma_address(sgt->sgl);
++	ring_size = sgt->sgl->length;
++	ring_offset = sgt->sgl->offset;
+ 	sg_free_table(sgt);
+ 	kfree(sgt);
+ 
+@@ -1231,8 +1237,11 @@ uaudio_endpoint_setup(struct snd_usb_substream *subs,
+ 		goto clear_pa;
+ 	}
+ 
+-	mem_info->iova = PREPEND_SID_TO_IOVA(iova, uaudio_qdev->data->sid);
+-	mem_info->size = PAGE_SIZE;
++	/* add intra-page offset so DSP IOVA resolves to the correct 4K slot */
++	mem_info->iova = PREPEND_SID_TO_IOVA(iova + ring_offset,
++					     uaudio_qdev->data->sid);
++	mem_info->size = ring_size;
++	*ring_iova = iova;
+ 
+ 	return 0;
+ 
+@@ -1260,6 +1269,8 @@ static int uaudio_event_ring_setup(struct snd_usb_substream *subs,
+ 	bool dma_coherent;
+ 	unsigned long iova;
+ 	struct page *pg;
++	unsigned int ring_size;
++	unsigned int ring_offset;
+ 	int ret;
+ 
+ 	dma_coherent = dev_is_dma_coherent(subs->dev->bus->sysdev);
+@@ -1288,6 +1299,8 @@ static int uaudio_event_ring_setup(struct snd_usb_substream *subs,
+ 	pg = sg_page(sgt->sgl);
+ 	er_pa = page_to_phys(pg);
+ 	mem_info->dma = sg_dma_address(sgt->sgl);
++	ring_size = sgt->sgl->length;
++	ring_offset = sgt->sgl->offset;
+ 	sg_free_table(sgt);
+ 	kfree(sgt);
+ 
+@@ -1298,8 +1311,10 @@ static int uaudio_event_ring_setup(struct snd_usb_substream *subs,
+ 		goto clear_pa;
+ 	}
+ 
+-	mem_info->iova = PREPEND_SID_TO_IOVA(iova, uaudio_qdev->data->sid);
+-	mem_info->size = PAGE_SIZE;
++	/* add intra-page offset so DSP IOVA resolves to the correct 4K slot */
++	mem_info->iova = PREPEND_SID_TO_IOVA(iova + ring_offset,
++					     uaudio_qdev->data->sid);
++	mem_info->size = ring_size;
+ 
+ 	return 0;
+ 
+@@ -1435,6 +1450,7 @@ static int prepare_qmi_response(struct snd_usb_substream *subs,
+ 				struct qmi_uaudio_stream_resp_msg_v01 *resp,
+ 				int info_idx)
+ {
++	unsigned long data_ring_iova = 0, sync_ring_iova = 0;
+ 	struct q6usb_offload *data;
+ 	int pcm_dev_num;
+ 	int card_num;
+@@ -1467,7 +1483,7 @@ static int prepare_qmi_response(struct snd_usb_substream *subs,
+ 	resp->std_as_opr_intf_desc_valid = 1;
+ 	ret = uaudio_endpoint_setup(subs, subs->data_endpoint, card_num,
+ 				    &resp->xhci_mem_info.tr_data,
+-				    &resp->std_as_data_ep_desc);
++				    &resp->std_as_data_ep_desc, &data_ring_iova);
+ 	if (ret < 0)
+ 		return ret;
+ 
+@@ -1476,7 +1492,7 @@ static int prepare_qmi_response(struct snd_usb_substream *subs,
+ 	if (subs->sync_endpoint) {
+ 		ret = uaudio_endpoint_setup(subs, subs->sync_endpoint, card_num,
+ 					    &resp->xhci_mem_info.tr_sync,
+-					    &resp->std_as_sync_ep_desc);
++					    &resp->std_as_sync_ep_desc, &sync_ring_iova);
+ 		if (ret < 0)
+ 			goto drop_data_ep;
+ 
+@@ -1537,11 +1553,9 @@ static int prepare_qmi_response(struct snd_usb_substream *subs,
+ 	uadev[card_num].usb_core_id = resp->controller_num;
+ 
+ 	/* cache intf specific info to use it for unmap and free xfer buf */
+-	uadev[card_num].info[info_idx].data_xfer_ring_va =
+-					IOVA_MASK(resp->xhci_mem_info.tr_data.iova);
++	uadev[card_num].info[info_idx].data_xfer_ring_va = data_ring_iova;
+ 	uadev[card_num].info[info_idx].data_xfer_ring_size = PAGE_SIZE;
+-	uadev[card_num].info[info_idx].sync_xfer_ring_va =
+-					IOVA_MASK(resp->xhci_mem_info.tr_sync.iova);
++	uadev[card_num].info[info_idx].sync_xfer_ring_va = sync_ring_iova;
+ 	uadev[card_num].info[info_idx].sync_xfer_ring_size = PAGE_SIZE;
+ 	uadev[card_num].info[info_idx].xfer_buf_iova =
+ 					IOVA_MASK(resp->xhci_mem_info.xfer_buff.iova);
+@@ -1575,13 +1589,12 @@ static int prepare_qmi_response(struct snd_usb_substream *subs,
+ 	usb_offload_put(subs->dev);
+ drop_sync_ep:
+ 	if (subs->sync_endpoint) {
+-		uaudio_iommu_unmap(MEM_XFER_RING,
+-				   IOVA_MASK(resp->xhci_mem_info.tr_sync.iova),
+-				   PAGE_SIZE, PAGE_SIZE);
++		uaudio_iommu_unmap(MEM_XFER_RING, sync_ring_iova, PAGE_SIZE,
++				   PAGE_SIZE);
+ 	}
+ drop_data_ep:
+-	uaudio_iommu_unmap(MEM_XFER_RING, IOVA_MASK(resp->xhci_mem_info.tr_data.iova),
+-			   PAGE_SIZE, PAGE_SIZE);
++	uaudio_iommu_unmap(MEM_XFER_RING, data_ring_iova, PAGE_SIZE,
++			   PAGE_SIZE);
+ 
+ 	return ret;
+ }
+From patchwork Thu Nov  5 17:51:02 2026
+Content-Type: text/plain; charset="utf-8"
+MIME-Version: 1.0
+Content-Transfer-Encoding: 7bit
+X-Patchwork-Submitter: Mathias Nyman <mathias.nyman@linux.intel.com>
+X-Patchwork-Id: 14954607
+Authentication-Results: smtp.subspace.kernel.org;
+ arc=none smtp.remote-ip=192.198.163.7
+ARC-Seal: i=1; d=subspace.kernel.org; s=arc20261015; a=rsa-sha256; cv=none;
+	t=1793901087;
+	b=2twzLY9k0uLz+Xh7VzHr3zbKQVXFUpunLuBJMc/zMHnkRdHbMo1mIty/U3mjhJM3Mctv
+	 h4/HNZGgdGlpHu/Xka6jHmKfrxjZcOpN4cz4Kx8UQF3gCNoz56ZwXPJZGC8j2Pjdq4zKJ
+	 6jATsq4QQ/CUn87h7ys2oez7PFGtNKZrMonAeYetKTvjaA9z50gMGY3x3wQc3HiUQyZtY
+	 P4sgdiAz3vcLGLRjzaKYR1MgPaqig4jEiVukfIShgYKvDZSdQ5MBxi7Cz8EtGc5BAYaR2
+	 Ko2t5RHHtpFJkibaptCliJN8UvBVPuIfPl34YrVBkZhrsfRUPv5EhN+MJH+xCeb41Vw==
+ARC-Message-Signature: i=1; d=subspace.kernel.org; s=arc20261015;
+	a=rsa-sha256; c=relaxed/relaxed; t=1793901087;
+	h=DMARC-Filter:DKIM-Signature:X-CSE-ConnectionGUID:X-CSE-MsgGUID:
+	 X-IronPort-AV:X-IronPort-AV:Received:X-CSE-ConnectionGUID:
+	 X-CSE-MsgGUID:X-ExtLoop1:X-IronPort-AV:Received:From:To:Cc:Subject:
+	 Date:Message-ID:X-Mailer:In-Reply-To:References:MIME-Version:
+	 Content-Transfer-Encoding;
+	bh=eY7xBQplfrM5w25+6tmhZ6TSrRMXHGo/FBJF8L3nyZM=;
+	b=jfqfgsJLR7ZlchQ+ivPJp057DdARCLEWoAioxUBUddjv1Cmc/4nlpSInaQr/38lLpCsG
+	 NVZnVvrYgQJ1Sy6VHskFbYVGsdLQgMmVJtEb8WLafScFvX9T7RJbZwzwWGDMqk19OjGVP
+	 WRICX0xsFLw3PJHA1nxNgldB3RrGnG3M86mqFSs++V63rqjMjfjEtkxKgQlk7IUJRWfjL
+	 tzlRMe3LiWlTqFLXABUvs2lmdIOkGzzkg9VWYIy2TXkEFu/vDWwTVTLiJKV76AbN+9S7C
+	 KtgKPsFjaEbxaAFkVgKIVic56Mo6NuiGlKrdJec021vntBl0qDT6t30fIc0lHL+JD/g==
+ARC-Authentication-Results: i=1; smtp.subspace.kernel.org;
+	dmarc=pass header.from=linux.intel.com;
+	spf=pass smtp.mailfrom=linux.intel.com;
+	dkim=pass header.d=intel.com header.i=@intel.com header.a=rsa-sha256
+ header.s=Intel header.b=ENkvYzN3;
+	arc=none smtp.remote-ip=192.198.163.7
+Received: from mgamail.intel.com (mgamail.intel.com [192.198.163.7])
+	(using TLSv1.2 with cipher ECDHE-ECDSA-AES256-GCM-SHA384 (256/256 bits))
+	(No client certificate requested)
+	by smtp.subspace.kernel.org (Postfix) with ESMTPS id 36ED4606A32C
+	for <linux-usb@vger.kernel.org>; Thu,  5 Nov 2026 17:51:27 +0000 (UTC)
+DMARC-Filter: OpenDMARC Filter v1.4.2 smtp.subspace.kernel.org 36ED4606A32C
+Authentication-Results: smtp.subspace.kernel.org;
+ dmarc=pass (p=none dis=none) header.from=linux.intel.com
+Authentication-Results: smtp.subspace.kernel.org;
+ spf=pass smtp.mailfrom=linux.intel.com
+Authentication-Results: smtp.subspace.kernel.org;
+	dkim=pass (2048-bit key,
+ unprotected) header.d=intel.com header.i=@intel.com header.a=rsa-sha256
+ header.s=Intel header.b=ENkvYzN3
+DKIM-Signature: v=1; a=rsa-sha256; c=relaxed/simple;
+  d=intel.com; i=@intel.com; q=dns/txt; s=Intel;
+  t=1793901087; x=1825437087;
+  h=from:to:cc:subject:date:message-id:in-reply-to:
+   references:mime-version:content-transfer-encoding;
+  bh=s+JzeMwzTGnTNwsEDR2ytQU2NDV3WEEoasJ2oYKdQmg=;
+  b=ENkvYzN361pbMcU+l0kKiZUQLlJKW4lU30C+rb9OxbJjSxNY21qqaXsV
+   yRmpa2cZlnAtdCbAJdEkwzL2w4vcR9FO7XeF2R1FoIr1bNQRP+gJSrolG
+   Pjbi4cQSAr6zBeZ19ycfNGdpu0bZZMRcpERfuCM3wMzcnS/XgwLAuIG9E
+   3Wfely/FhD5pH6XWuEIk3Ch9AzbIQu4K74CHZ87OE5RMu6F7x7g+s7mXW
+   rZ7rrDR147dHgFgDJsUnv3qauUKcfyQPI4sFDhVqvmeVLe4uwp0rO5fOn
+   oQ/xsX6NruXTG4pTX5NsQxCNex1oHebBe7rallDIAIkTepdkxq3bug4qA
+   Q==;
+X-CSE-ConnectionGUID: VmBhIxmqQgi+LItGaLh8KA==
+X-CSE-MsgGUID: 2HrRhCnNT4CQ/LL93MqD9A==
+X-IronPort-AV: E=McAfee;i="6800,10657,11957"; a="2572531"
+X-IronPort-AV: E=Sophos;i="6.27,197,1787036400";
+   d="scan'208";a="2572531"
+Received: from fmviesa004.fm.intel.com ([10.60.135.144])
+  by fmvoesa101.fm.intel.com with ESMTP/TLS/ECDHE-RSA-AES256-GCM-SHA384;
+ 05 Nov 2026 09:51:25 -0800
+X-CSE-ConnectionGUID: CElr9KuiQ8KLd4vmYEX+kA==
+X-CSE-MsgGUID: XZXePtriQ9iBAk9q58cr7g==
+X-ExtLoop1: 1
+X-IronPort-AV: E=Sophos;i="6.27,197,1787036400";
+   d="scan'208";a="7064860"
+Received: from amilburn-desk.amilburn-desk (HELO mnyman-desk.home)
+ ([10.245.244.193])
+  by smtpauth.intel.com with ESMTP/TLS/ECDHE-RSA-AES256-GCM-SHA384;
+ 05 Nov 2026 09:51:24 -0800
+From: Mathias Nyman <mathias.nyman@linux.intel.com>
+To: <gregkh@linuxfoundation.org>
+Cc: <linux-usb@vger.kernel.org>,
+	Mathias Nyman <mathias.nyman@linux.intel.com>,
+	stable <stable@kernel.org>
+Subject: [PATCH 1/5] xhci: keep port link_inactive and connected flags in sync
+ when polled
+Date: Thu,  5 Nov 2026 19:51:02 +0200
+Message-ID: <20261105175106.241182-2-mathias.nyman@linux.intel.com>
+X-Mailer: git-send-email 2.43.0
+In-Reply-To: <20261105175106.241182-1-mathias.nyman@linux.intel.com>
+References: <20261105175106.241182-1-mathias.nyman@linux.intel.com>
+X-Mailing-List: linux-usb@vger.kernel.org
+List-Id: <linux-usb.vger.kernel.org>
+List-Post: <mailto:linux-usb@vger.kernel.org>
+List-Help: <mailto:linux-usb+help@vger.kernel.org>
+List-Subscribe: <mailto:linux-usb+subscribe@vger.kernel.org>
+List-Unsubscribe: <mailto:linux-usb+unsubscribe@vger.kernel.org>
+List-Owner: <mailto:linux-usb+owner@vger.kernel.org>
+Precedence: list
+MIME-Version: 1.0
+
+Update port 'link_inactive' and 'connected' flags even if xHC isn't
+generating port change events.
+
+xHC only generates port change events on port changes after old port
+change bits are cleared. Hub driver is often kept up to date
+by polling the port status.
+
+Sashiko reported a possible case where all port changes after a port
+reset take place before hub driver clears the reset change bit.
+This way the port can end up connected and fully running with link
+in u0 without a port event clearing the 'link_inactive' or setting
+the 'connected' flags.
+
+A protocol STALL in this state would set EP_DROP_PENDING, and
+prevent all future URBs for the endpoint.
+
+Fix this by also updating the flags during get_port_status(), when
+hub driver is polling the port state.
+
+Fixes: 6895dbdc19d9 ("xhci: give back TDs and clean up ep0 after disconnect")
+Link: https://lore.kernel.org/linux-usb/sashiko-outbox-190046@kernel.org/
+Cc: stable <stable@kernel.org>
+Signed-off-by: Mathias Nyman <mathias.nyman@linux.intel.com>
+Tested-by: Xu Yang <xu.yang_2@nxp.com>
+---
+ drivers/usb/host/xhci-hub.c | 6 ++++++
+ 1 file changed, 6 insertions(+)
+
+diff --git a/drivers/usb/host/xhci-hub.c b/drivers/usb/host/xhci-hub.c
+index 470bafe1802b..55430b673f1e 100644
+--- a/drivers/usb/host/xhci-hub.c
++++ b/drivers/usb/host/xhci-hub.c
+@@ -1166,6 +1166,12 @@ static u32 xhci_get_port_status(struct usb_hcd *hcd, struct xhci_bus_state *bus_
+ 	if (portsc & PORT_RESET)
+ 		status |= USB_PORT_STAT_RESET;
+ 
++	/* track connect and link error status when hub is polling */
++	if (!(portsc & PORT_RESET)) {
++		port->link_inactive = (portsc & PORT_PLS_MASK) == XDEV_INACTIVE;
++		port->connected = !!(portsc & PORT_CONNECT);
++	}
++
+ 	/* USB2 and USB3 specific bits, including Port Link State */
+ 	if (hcd->speed >= HCD_USB3)
+ 		xhci_get_usb3_port_status(port, &status, portsc);
+From patchwork Thu Nov  5 17:51:03 2026
+Content-Type: text/plain; charset="utf-8"
+MIME-Version: 1.0
+Content-Transfer-Encoding: 7bit
+X-Patchwork-Submitter: Mathias Nyman <mathias.nyman@linux.intel.com>
+X-Patchwork-Id: 14954606
+Authentication-Results: smtp.subspace.kernel.org;
+ arc=none smtp.remote-ip=192.198.163.7
+ARC-Seal: i=1; d=subspace.kernel.org; s=arc20261015; a=rsa-sha256; cv=none;
+	t=1793901088;
+	b=O3VoOLSEA3fn8nu7/ZAHJjjz30Yllpk+OMKzyA2xBxem3vCPo9QbRRZpbkH7PaSVrxmz
+	 EkbkbBxpt4TUO/t//mjzxPuHwfsV5dUQhbhCqBUMDiBITHI7sez8AsF9ojUH9PuFKtfPS
+	 soUcMKtHgtO1wsC3Ge29KgxSLCZe8Ys3XhTemhdsh5tPnXiSetay1l9+rybP3iAplNLgv
+	 zXnD7tGXrM4INUyKNq0dgiI40QvxcUkQX9oKTxGlHbZ96Ax+nAqSVFxrh3lzoWSwvz2RW
+	 h96LVJcRpX4k91uqlkxE/Hae+pC0OnUIcQMa9QDRTlzvVzllbiezDNqrq0od/ZQbNvA==
+ARC-Message-Signature: i=1; d=subspace.kernel.org; s=arc20261015;
+	a=rsa-sha256; c=relaxed/relaxed; t=1793901088;
+	h=DMARC-Filter:DKIM-Signature:X-CSE-ConnectionGUID:X-CSE-MsgGUID:
+	 X-IronPort-AV:X-IronPort-AV:Received:X-CSE-ConnectionGUID:
+	 X-CSE-MsgGUID:X-ExtLoop1:X-IronPort-AV:Received:From:To:Cc:Subject:
+	 Date:Message-ID:X-Mailer:In-Reply-To:References:MIME-Version:
+	 Content-Transfer-Encoding;
+	bh=KJizlVtBLvzGN6fffR98BVrqK2zlPa9v71oTuZwwdI8=;
+	b=W0aRD1L1cJTBJwoxne+eOoAaBKjHS1XVXPY2+N2FCLJTtbP4dXL2AsrlYcGKrt50+UJT
+	 N8hNj6pJoOi9qPKg06b70ZZx8kchHoI2RMyZPtvZfql3tWuydO9DsUdaGu7xb9Yu2UeGv
+	 7X4WXnjeYiJJISNfi3lsFbkIJ/Ima9uV6nBuoXpi2sycQFb7JUJFtlLAX85C9WDd1B8qX
+	 x3zlqB7ol+ThHVqNdOmY+Ko8sYjAN73kr775tc58t8V8zPJv6RrdA8ZtAxEQBlgRDhfR1
+	 PZU5XxY5UMXpftJqde430m/c2Mc2Xnm1thM+fnzp3xtHtVXkJ/ySwbtazvn/G8LjgWg==
+ARC-Authentication-Results: i=1; smtp.subspace.kernel.org;
+	dmarc=pass header.from=linux.intel.com;
+	spf=pass smtp.mailfrom=linux.intel.com;
+	dkim=pass header.d=intel.com header.i=@intel.com header.a=rsa-sha256
+ header.s=Intel header.b=hkd7bdBE;
+	arc=none smtp.remote-ip=192.198.163.7
+Received: from mgamail.intel.com (mgamail.intel.com [192.198.163.7])
+	(using TLSv1.2 with cipher ECDHE-ECDSA-AES256-GCM-SHA384 (256/256 bits))
+	(No client certificate requested)
+	by smtp.subspace.kernel.org (Postfix) with ESMTPS id 0193A606A333;
+	Thu,  5 Nov 2026 17:51:27 +0000 (UTC)
+DMARC-Filter: OpenDMARC Filter v1.4.2 smtp.subspace.kernel.org 0193A606A333
+Authentication-Results: smtp.subspace.kernel.org;
+ dmarc=pass (p=none dis=none) header.from=linux.intel.com
+Authentication-Results: smtp.subspace.kernel.org;
+ spf=pass smtp.mailfrom=linux.intel.com
+Authentication-Results: smtp.subspace.kernel.org;
+	dkim=pass (2048-bit key,
+ unprotected) header.d=intel.com header.i=@intel.com header.a=rsa-sha256
+ header.s=Intel header.b=hkd7bdBE
+DKIM-Signature: v=1; a=rsa-sha256; c=relaxed/simple;
+  d=intel.com; i=@intel.com; q=dns/txt; s=Intel;
+  t=1793901088; x=1825437088;
+  h=from:to:cc:subject:date:message-id:in-reply-to:
+   references:mime-version:content-transfer-encoding;
+  bh=BWER8i7SUATVcxdzh06wJWoUzJI5CFwAxDOJkt5Txq0=;
+  b=hkd7bdBEhXuCC9cgDMTL6X6KL4Yy2/4mX5f9okj+aekdWsZOieSDhDo3
+   WxmIrheHAKI/nfFT3TJSGmPzFNm955TiqCrMD+D8TPOgOivcqiyzVbJI8
+   9Hl/cAZXWl0/3r3LN7NED7OqpAkw4tcIzq/iaAiDNqGunEpIm6gslc1SN
+   XbLme/1A4XikVfu+y8Uibq4p0404sEFyywIMiFq58w5tv/3jP+xd5uYme
+   LHPpjmZNpPfUvzYJKyXpsuAc7JY1tzUBGbciZa0kufIgU3LddhVZPRzU/
+   SgyXCPN/zTaQ8r40O/odBBJdXe/MU1Qp5ueJJrWdfbxcHS/THs+KGilsE
+   g==;
+X-CSE-ConnectionGUID: 5ezkPAvfSWWx6+bizoFGvQ==
+X-CSE-MsgGUID: kYarc4NmQjOuMoZrMAihjQ==
+X-IronPort-AV: E=McAfee;i="6800,10657,11957"; a="2572539"
+X-IronPort-AV: E=Sophos;i="6.27,197,1787036400";
+   d="scan'208";a="2572539"
+Received: from fmviesa004.fm.intel.com ([10.60.135.144])
+  by fmvoesa101.fm.intel.com with ESMTP/TLS/ECDHE-RSA-AES256-GCM-SHA384;
+ 05 Nov 2026 09:51:27 -0800
+X-CSE-ConnectionGUID: IhHYZZPaQ6mI9dTOiuHkXA==
+X-CSE-MsgGUID: kZNdolaiT1O3YI1/PgB+vg==
+X-ExtLoop1: 1
+X-IronPort-AV: E=Sophos;i="6.27,197,1787036400";
+   d="scan'208";a="7064865"
+Received: from amilburn-desk.amilburn-desk (HELO mnyman-desk.home)
+ ([10.245.244.193])
+  by smtpauth.intel.com with ESMTP/TLS/ECDHE-RSA-AES256-GCM-SHA384;
+ 05 Nov 2026 09:51:26 -0800
+From: Mathias Nyman <mathias.nyman@linux.intel.com>
+To: <gregkh@linuxfoundation.org>
+Cc: <linux-usb@vger.kernel.org>,
+	Xu Rao <raoxu@uniontech.com>,
+	stable@vger.kernel.org,
+	Niklas Neronin <niklas.neronin@linux.intel.com>,
+	Mathias Nyman <mathias.nyman@linux.intel.com>
+Subject: [PATCH 2/5] usb: xhci: disable the correct slot on alloc_dev failure
+Date: Thu,  5 Nov 2026 19:51:03 +0200
+Message-ID: <20261105175106.241182-3-mathias.nyman@linux.intel.com>
+X-Mailer: git-send-email 2.43.0
+In-Reply-To: <20261105175106.241182-1-mathias.nyman@linux.intel.com>
+References: <20261105175106.241182-1-mathias.nyman@linux.intel.com>
+X-Mailing-List: linux-usb@vger.kernel.org
+List-Id: <linux-usb.vger.kernel.org>
+List-Post: <mailto:linux-usb@vger.kernel.org>
+List-Help: <mailto:linux-usb+help@vger.kernel.org>
+List-Subscribe: <mailto:linux-usb+subscribe@vger.kernel.org>
+List-Unsubscribe: <mailto:linux-usb+unsubscribe@vger.kernel.org>
+List-Owner: <mailto:linux-usb+owner@vger.kernel.org>
+Precedence: list
+MIME-Version: 1.0
+
+From: Xu Rao <raoxu@uniontech.com>
+
+xhci_alloc_dev() stores the Slot ID returned by the Enable Slot command
+in the local slot_id variable.  udev->slot_id is updated only after
+xhci_alloc_virt_device() succeeds.
+
+If endpoint resource reservation or virtual device allocation fails
+before that update, the error path passes udev->slot_id to
+xhci_disable_and_free_slot().  During initial enumeration this is slot 0.
+When reallocating a device whose virtual device is missing or belongs to
+another usb_device, udev->slot_id may contain a stale Slot ID.
+The newly enabled slot can therefore remain active, or the wrong slot can
+be disabled.
+
+Pass slot_id, which identifies the slot enabled by this invocation.
+xhci_disable_and_free_slot() already handles a missing xhci->devs entry.
+
+Fixes: 3ffbba9511b4 ("USB: xhci: Allocate and address USB devices")
+Cc: stable@vger.kernel.org
+Signed-off-by: Xu Rao <raoxu@uniontech.com>
+Reviewed-by: Niklas Neronin <niklas.neronin@linux.intel.com>
+Signed-off-by: Mathias Nyman <mathias.nyman@linux.intel.com>
+---
+ drivers/usb/host/xhci.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/drivers/usb/host/xhci.c b/drivers/usb/host/xhci.c
+index b50a582be1fb..94da0268b7b3 100644
+--- a/drivers/usb/host/xhci.c
++++ b/drivers/usb/host/xhci.c
+@@ -4301,7 +4301,7 @@ int xhci_alloc_dev(struct usb_hcd *hcd, struct usb_device *udev)
+ 	return 1;
+ 
+ disable_slot:
+-	xhci_disable_and_free_slot(xhci, udev->slot_id);
++	xhci_disable_and_free_slot(xhci, slot_id);
+ 
+ 	return 0;
+ }
+From patchwork Thu Nov  5 17:51:04 2026
+Content-Type: text/plain; charset="utf-8"
+MIME-Version: 1.0
+Content-Transfer-Encoding: 7bit
+X-Patchwork-Submitter: Mathias Nyman <mathias.nyman@linux.intel.com>
+X-Patchwork-Id: 14954610
+Authentication-Results: smtp.subspace.kernel.org;
+ arc=none smtp.remote-ip=192.198.163.7
+ARC-Seal: i=1; d=subspace.kernel.org; s=arc20261015; a=rsa-sha256; cv=none;
+	t=1793901090;
+	b=FPm3ayzw5v4QzLfFANaZyeBQ13dHsf9x4bVKv7C43U+cJyNgbbdZZb0btoPcI+L2I5Dv
+	 2IVZjuc3L7B1emE0j2gYKNe9xJVQyA1GpoJRMIQVS679INkj3cRGp3I2XSDAcyOFY4Bug
+	 tITUduTVsWW8nybAETgzj+5jlcyVdUd5llJoOFV3naeCDmhox8CDZ3YlNcLH575aHRfqc
+	 08VVc/4t8A3zcLFA0ev1p9J69o7s5VYQtcA0yfoX5yvcDIjXhrLykYCH0QQCVHLsfjEAZ
+	 ESy/DQQc45QKbPGeTPvUxjm8DMZwuyCOlLhAcBTAtyU2meoxP2mp8uROCMHs2p6NOdA==
+ARC-Message-Signature: i=1; d=subspace.kernel.org; s=arc20261015;
+	a=rsa-sha256; c=relaxed/relaxed; t=1793901090;
+	h=DMARC-Filter:DKIM-Signature:X-CSE-ConnectionGUID:X-CSE-MsgGUID:
+	 X-IronPort-AV:X-IronPort-AV:Received:X-CSE-ConnectionGUID:
+	 X-CSE-MsgGUID:X-ExtLoop1:X-IronPort-AV:Received:From:To:Cc:Subject:
+	 Date:Message-ID:X-Mailer:In-Reply-To:References:MIME-Version:
+	 Content-Transfer-Encoding;
+	bh=ibHPfRmXhU7PfDQCKJSUbQDufm7aILOjC5+xStnQXzE=;
+	b=gI9xtJFvkT3EitUwG/bh1IfSJodw2aH1Kd4ZX2v9vKBjfylCqgxIA7VUagM/3sy8+VjG
+	 AGooIW6T0QuZ48g+Q9nBdOi4GmXrr5YjcJqVbA+EQ4M+y5wT3fpDC6rNxv6ie/aacH1iw
+	 EnhoFKptYdx1ZACLhPZzSlirU8W7SDUr7PnBHdHXh6/pOTusWvEKeg2Q6AQu9+qk+i4VU
+	 P0fpxxK0y3iq0QKnO+nOl5rSbK6FrCFagsOw6Jawd7kEw3nXOIYup5Lh/H75etJ45Cuv1
+	 SR4DByWCFACO+sOwYZtL7MVSOq3waZtoHTQRcI7cYbuqXeyhMQCsyPYIrsOufBXIBIw==
+ARC-Authentication-Results: i=1; smtp.subspace.kernel.org;
+	dmarc=pass header.from=linux.intel.com;
+	spf=pass smtp.mailfrom=linux.intel.com;
+	dkim=pass header.d=intel.com header.i=@intel.com header.a=rsa-sha256
+ header.s=Intel header.b=cP0vja2J;
+	arc=none smtp.remote-ip=192.198.163.7
+Received: from mgamail.intel.com (mgamail.intel.com [192.198.163.7])
+	(using TLSv1.2 with cipher ECDHE-ECDSA-AES256-GCM-SHA384 (256/256 bits))
+	(No client certificate requested)
+	by smtp.subspace.kernel.org (Postfix) with ESMTPS id 56D5D606A329;
+	Thu,  5 Nov 2026 17:51:30 +0000 (UTC)
+DMARC-Filter: OpenDMARC Filter v1.4.2 smtp.subspace.kernel.org 56D5D606A329
+Authentication-Results: smtp.subspace.kernel.org;
+ dmarc=pass (p=none dis=none) header.from=linux.intel.com
+Authentication-Results: smtp.subspace.kernel.org;
+ spf=pass smtp.mailfrom=linux.intel.com
+Authentication-Results: smtp.subspace.kernel.org;
+	dkim=pass (2048-bit key,
+ unprotected) header.d=intel.com header.i=@intel.com header.a=rsa-sha256
+ header.s=Intel header.b=cP0vja2J
+DKIM-Signature: v=1; a=rsa-sha256; c=relaxed/simple;
+  d=intel.com; i=@intel.com; q=dns/txt; s=Intel;
+  t=1793901090; x=1825437090;
+  h=from:to:cc:subject:date:message-id:in-reply-to:
+   references:mime-version:content-transfer-encoding;
+  bh=goFA/ztPQOMgqcsSnt/3SiXl4vOpPed6uZQcj+75rRY=;
+  b=cP0vja2JEtzVCJvEFSozJEXoalxCziKyJFHLTPKqpzW7TIQ71Z1CAJYY
+   kLYS2zB1iNVCMVkVbOSPM4yYxKl7q9ivOa+mtA33zALwELEr8JboN65oo
+   0RnjbXqPdUgVFs54YWN62m2zQ2ZqJIO1K6feDYs0VOX7JbS69IFdYmh8v
+   5mTHW/V+dgj4wD+ds99yKnFsh/7I9098vFzXkdispnQymo2zxre5fTcJz
+   sGI4Spi3L8DkW1XjU5YYGJIRU0NAITYV7a8fA6ENlYXN+yjRnW3xbHzoq
+   VlN48KzIK0xZunlWkumGyvMtD0wJ/1vZDg6ZQvxZNBsdrcuHsfki/5lGS
+   g==;
+X-CSE-ConnectionGUID: Sa2i2CAETZ+C33inMjY2Pg==
+X-CSE-MsgGUID: vIoJIkPGQXSKMrKmznOuTg==
+X-IronPort-AV: E=McAfee;i="6800,10657,11957"; a="2572545"
+X-IronPort-AV: E=Sophos;i="6.27,197,1787036400";
+   d="scan'208";a="2572545"
+Received: from fmviesa004.fm.intel.com ([10.60.135.144])
+  by fmvoesa101.fm.intel.com with ESMTP/TLS/ECDHE-RSA-AES256-GCM-SHA384;
+ 05 Nov 2026 09:51:30 -0800
+X-CSE-ConnectionGUID: mtPUfoxLRfCVNqR/zsv7rA==
+X-CSE-MsgGUID: iFluPaJCSrWX5UYUk7FFNw==
+X-ExtLoop1: 1
+X-IronPort-AV: E=Sophos;i="6.27,197,1787036400";
+   d="scan'208";a="7064873"
+Received: from amilburn-desk.amilburn-desk (HELO mnyman-desk.home)
+ ([10.245.244.193])
+  by smtpauth.intel.com with ESMTP/TLS/ECDHE-RSA-AES256-GCM-SHA384;
+ 05 Nov 2026 09:51:28 -0800
+From: Mathias Nyman <mathias.nyman@linux.intel.com>
+To: <gregkh@linuxfoundation.org>
+Cc: <linux-usb@vger.kernel.org>,
+	Rishabh Jain <rishabh.jain1198@gmail.com>,
+	stable@vger.kernel.org,
+	Mario Limonciello <superm1@kernel.org>,
+	McKenna Fan <blue_sun@tuta.io>,
+	Quinn Schive <quinnschive@hotmail.com>,
+	Bruno Filipe <bmilreu@gmail.com>,
+	Maciej Zonski <me@zonni.pl>,
+	Mathias Nyman <mathias.nyman@linux.intel.com>
+Subject: [PATCH 3/5] usb: pci-quirks: always assert xHCI OS ownership
+Date: Thu,  5 Nov 2026 19:51:04 +0200
+Message-ID: <20261105175106.241182-4-mathias.nyman@linux.intel.com>
+X-Mailer: git-send-email 2.43.0
+In-Reply-To: <20261105175106.241182-1-mathias.nyman@linux.intel.com>
+References: <20261105175106.241182-1-mathias.nyman@linux.intel.com>
+X-Mailing-List: linux-usb@vger.kernel.org
+List-Id: <linux-usb.vger.kernel.org>
+List-Post: <mailto:linux-usb@vger.kernel.org>
+List-Help: <mailto:linux-usb+help@vger.kernel.org>
+List-Subscribe: <mailto:linux-usb+subscribe@vger.kernel.org>
+List-Unsubscribe: <mailto:linux-usb+unsubscribe@vger.kernel.org>
+List-Owner: <mailto:linux-usb+owner@vger.kernel.org>
+Precedence: list
+MIME-Version: 1.0
+
+From: Rishabh Jain <rishabh.jain1198@gmail.com>
+
+The xHCI ownership protocol requires the OS driver to assert the HC OS
+Owned semaphore before using the host controller, then wait for HC BIOS
+Owned to clear if firmware owns it.
+
+quirk_usb_handoff_xhci() currently asserts OS Owned only when BIOS Owned
+is already set. If firmware leaves BIOS Owned clear, Linux uses the xHC
+while both ownership semaphores remain clear.
+
+The timeout fallback also clears BIOS Owned using the original register
+value, which can clear OS Owned at the same time.
+
+On an AMD PROM21 xHCI controller (1022:43fc), this caused every S3
+resume to terminate Controller Restore State with USBSTS 0x401. Linux
+then reset the host controller, both root hubs and the USB Bluetooth
+adapter.
+
+The controller entered resume ready and halted with USBSTS 0x1.
+Endpoint state, 100 ms save/restore delays, scratchpads, the DCBAA,
+device contexts and command, event and transfer rings were verified not
+to cause the restore error.
+
+Across four S3 cycles, asserting only HC OS Owned changed USBLEGSUP from
+0x00000801 to 0x01000801 and eliminated the restore failure. Testing
+included the unmodified 7.1.8-ogc1.1.fc44.x86_64 distribution kernel
+using a test module that set the HC OS Owned semaphore. The same test
+was repeated after review with the same result. Clearing USBLEGCTLSTS
+was independently verified to be unnecessary.
+
+Always assert OS Owned for controllers using the standard xHCI handoff,
+and leave the existing TI/Renesas forced handoff unchanged. Keep OS
+Owned asserted after the standard handoff, including when forcing BIOS
+Owned clear after a timeout, to prevent firmware from reclaiming the
+controller during subsequent suspends.
+
+Fixes: 66d4eadd8d06 ("USB: xhci: BIOS handoff and HW initialization.")
+Cc: stable@vger.kernel.org
+Reviewed-by: Mario Limonciello (AMD) <superm1@kernel.org>
+Tested-by: McKenna Fan <blue_sun@tuta.io>
+Tested-by: Quinn Schive <quinnschive@hotmail.com>
+Tested-by: Bruno Filipe <bmilreu@gmail.com>
+Tested-by: Maciej Zonski <me@zonni.pl>
+Signed-off-by: Rishabh Jain <rishabh.jain1198@gmail.com>
+Signed-off-by: Mathias Nyman <mathias.nyman@linux.intel.com>
+---
+ drivers/usb/host/pci-quirks.c | 13 ++++++++-----
+ 1 file changed, 8 insertions(+), 5 deletions(-)
+
+diff --git a/drivers/usb/host/pci-quirks.c b/drivers/usb/host/pci-quirks.c
+index f670e7aab984..1dbfd697a582 100644
+--- a/drivers/usb/host/pci-quirks.c
++++ b/drivers/usb/host/pci-quirks.c
+@@ -1195,10 +1195,11 @@ static void quirk_usb_handoff_xhci(struct pci_dev *pdev)
+ 			 && pdev->device == 0x0014)) {
+ 		val = (val | XHCI_HC_OS_OWNED) & ~XHCI_HC_BIOS_OWNED;
+ 		writel(val, base + ext_cap_offset);
+-	}
+-
+-	/* If the BIOS owns the HC, signal that the OS wants it, and wait */
+-	if (val & XHCI_HC_BIOS_OWNED) {
++	} else {
++		/*
++		 * Perform the standard handoff and leave OS ownership set to
++		 * keep the BIOS at bay during subsequent suspends.
++		 */
+ 		writel(val | XHCI_HC_OS_OWNED, base + ext_cap_offset);
+ 
+ 		/* Wait for 1 second with 10 microsecond polling interval */
+@@ -1210,7 +1211,9 @@ static void quirk_usb_handoff_xhci(struct pci_dev *pdev)
+ 			dev_warn(&pdev->dev,
+ 				 "xHCI BIOS handoff failed (BIOS bug ?) %08x\n",
+ 				 val);
+-			writel(val & ~XHCI_HC_BIOS_OWNED, base + ext_cap_offset);
++			writel((val | XHCI_HC_OS_OWNED) &
++			       ~XHCI_HC_BIOS_OWNED,
++			       base + ext_cap_offset);
+ 		}
+ 	}
+ 
+From patchwork Thu Nov  5 17:51:05 2026
+Content-Type: text/plain; charset="utf-8"
+MIME-Version: 1.0
+Content-Transfer-Encoding: 7bit
+X-Patchwork-Submitter: Mathias Nyman <mathias.nyman@linux.intel.com>
+X-Patchwork-Id: 14954608
+Authentication-Results: smtp.subspace.kernel.org;
+ arc=none smtp.remote-ip=192.198.163.7
+ARC-Seal: i=1; d=subspace.kernel.org; s=arc20261015; a=rsa-sha256; cv=none;
+	t=1793901093;
+	b=bt/H9ncOJWPWOmYrmGiGOxjHWgp7/W6uFTAcLLVTBZe1Z+ZCljtN6SXCRGfE3Fphr5/2
+	 1PIecsrsmmv3C9ZUrwmtEqV3C+idVFNJzPkQvVty9FbI7xDanP7cLzz9pXg6gU2mMYN2X
+	 viTaXQXPl0lOLmBqj9XFf6S3mMKE0s9OULEkYflxqx6lR6SxbhLJC0uQQOEi/x22/7TV3
+	 OaO4dyapEtBGw5HtuwNGJV8mckbuG6a+Wk2uP76xwp1+VdDT8axIJwkjP4qopR1cXCCsn
+	 mQpzYG7kzNeIEXpak88mlDC2+/qUsC+FNmf+lXni9uZ4e20XbnvvZr6z8IY/M+acZ3w==
+ARC-Message-Signature: i=1; d=subspace.kernel.org; s=arc20261015;
+	a=rsa-sha256; c=relaxed/relaxed; t=1793901093;
+	h=DMARC-Filter:DKIM-Signature:X-CSE-ConnectionGUID:X-CSE-MsgGUID:
+	 X-IronPort-AV:X-IronPort-AV:Received:X-CSE-ConnectionGUID:
+	 X-CSE-MsgGUID:X-ExtLoop1:X-IronPort-AV:Received:From:To:Cc:Subject:
+	 Date:Message-ID:X-Mailer:In-Reply-To:References:MIME-Version:
+	 Content-Transfer-Encoding;
+	bh=Wd9t4EcZwRn5nF864OY+rVrV4dEyUvV3kt0Zusv00p0=;
+	b=KHeur/feXfvYBYRofPhgL6xUwUOT32h534S2ErGmNGg4CcXQwjD+HPgCTyl9t5Aq+peQ
+	 lExJZo+0rXS18gI7K6EcdgRGW18Kg93fjdUjgUvcZ5G4zOg+fQMcDQa4WG4inywghkXW2
+	 k1lVFv+R65TWfwO2vIjxgmvUvPhch7/8nF6lM9COiNgb20p9c1zsABtvthfM4XAynr3/M
+	 U77SoZUUNg81qT8e0Ltmwfr70x8HoJG3hfOhheEe5U66ZGCa8SsmxYvdIV8PeknZhOBpv
+	 q9Kwy/ql03fjF1FHfbL2Zrs+pNzt/PtBsrq55vw7zXqzKxyI++81ccE43GIbXlCPg5A==
+ARC-Authentication-Results: i=1; smtp.subspace.kernel.org;
+	dmarc=pass header.from=linux.intel.com;
+	spf=pass smtp.mailfrom=linux.intel.com;
+	dkim=pass header.d=intel.com header.i=@intel.com header.a=rsa-sha256
+ header.s=Intel header.b=lUPxrmb9;
+	arc=none smtp.remote-ip=192.198.163.7
+Received: from mgamail.intel.com (mgamail.intel.com [192.198.163.7])
+	(using TLSv1.2 with cipher ECDHE-ECDSA-AES256-GCM-SHA384 (256/256 bits))
+	(No client certificate requested)
+	by smtp.subspace.kernel.org (Postfix) with ESMTPS id DA811606A31B
+	for <linux-usb@vger.kernel.org>; Thu,  5 Nov 2026 17:51:32 +0000 (UTC)
+DMARC-Filter: OpenDMARC Filter v1.4.2 smtp.subspace.kernel.org DA811606A31B
+Authentication-Results: smtp.subspace.kernel.org;
+ dmarc=pass (p=none dis=none) header.from=linux.intel.com
+Authentication-Results: smtp.subspace.kernel.org;
+ spf=pass smtp.mailfrom=linux.intel.com
+Authentication-Results: smtp.subspace.kernel.org;
+	dkim=pass (2048-bit key,
+ unprotected) header.d=intel.com header.i=@intel.com header.a=rsa-sha256
+ header.s=Intel header.b=lUPxrmb9
+DKIM-Signature: v=1; a=rsa-sha256; c=relaxed/simple;
+  d=intel.com; i=@intel.com; q=dns/txt; s=Intel;
+  t=1793901093; x=1825437093;
+  h=from:to:cc:subject:date:message-id:in-reply-to:
+   references:mime-version:content-transfer-encoding;
+  bh=fsbRzJMSn4T0l4s+6WDhChFfvAMVRzXljc4WCw0SI4M=;
+  b=lUPxrmb9HFb5L+G85Qp4HnlPPCkQ7gXguzsTvHDOc+onx/Fmv1uFUSSD
+   NsqEFLrJucvcwo+AvXb2I3PcdkFhHPYn/D/+hQ0dT7Z0QadGGK8y91zRt
+   OxDzx84aBj94gOt47FsqvqBtUu6gFgtpS88ZHhfVi+R3C7amqjMrX0xDg
+   6tg/tKjV9o0m1BxvlVO6VRZqvwq6NHEkr/rr90pmjIYY/GMxoR5W8f4kn
+   9nTSno/Gi0bgT3D3ibONsH1vbXGviq13PKZ/PQxReZyRLWKr4TwjV/RBc
+   02okysyYtaXHdhBeSvr5NUmDZ2QSwgKs51B7UUV4q/QCmkENv6dGvjKvX
+   A==;
+X-CSE-ConnectionGUID: 9nhhk9z0TUuhkY6bPMecrg==
+X-CSE-MsgGUID: uOa5QPsfTGetXOVABI5ruw==
+X-IronPort-AV: E=McAfee;i="6800,10657,11957"; a="2572565"
+X-IronPort-AV: E=Sophos;i="6.27,197,1787036400";
+   d="scan'208";a="2572565"
+Received: from fmviesa004.fm.intel.com ([10.60.135.144])
+  by fmvoesa101.fm.intel.com with ESMTP/TLS/ECDHE-RSA-AES256-GCM-SHA384;
+ 05 Nov 2026 09:51:32 -0800
+X-CSE-ConnectionGUID: etdZvtk1QHyawj/jSLcLng==
+X-CSE-MsgGUID: IC3vxdsnR7ivA/OziXzAiw==
+X-ExtLoop1: 1
+X-IronPort-AV: E=Sophos;i="6.27,197,1787036400";
+   d="scan'208";a="7064877"
+Received: from amilburn-desk.amilburn-desk (HELO mnyman-desk.home)
+ ([10.245.244.193])
+  by smtpauth.intel.com with ESMTP/TLS/ECDHE-RSA-AES256-GCM-SHA384;
+ 05 Nov 2026 09:51:31 -0800
+From: Mathias Nyman <mathias.nyman@linux.intel.com>
+To: <gregkh@linuxfoundation.org>
+Cc: <linux-usb@vger.kernel.org>,
+	Niklas Neronin <niklas.neronin@linux.intel.com>,
+	Harald Judt <h.judt@gmx.at>,
+	Lovekesh Solanki <lovekeshsolanki00@gmail.com>,
+	stable <stable@kernel.org>,
+	Mathias Nyman <mathias.nyman@linux.intel.com>
+Subject: [PATCH 4/5] usb: xhci: clear stale bandwidth data after hibernation
+Date: Thu,  5 Nov 2026 19:51:05 +0200
+Message-ID: <20261105175106.241182-5-mathias.nyman@linux.intel.com>
+X-Mailer: git-send-email 2.43.0
+In-Reply-To: <20261105175106.241182-1-mathias.nyman@linux.intel.com>
+References: <20261105175106.241182-1-mathias.nyman@linux.intel.com>
+X-Mailing-List: linux-usb@vger.kernel.org
+List-Id: <linux-usb.vger.kernel.org>
+List-Post: <mailto:linux-usb@vger.kernel.org>
+List-Help: <mailto:linux-usb+help@vger.kernel.org>
+List-Subscribe: <mailto:linux-usb+subscribe@vger.kernel.org>
+List-Unsubscribe: <mailto:linux-usb+unsubscribe@vger.kernel.org>
+List-Owner: <mailto:linux-usb+owner@vger.kernel.org>
+Precedence: list
+MIME-Version: 1.0
+
+From: Niklas Neronin <niklas.neronin@linux.intel.com>
+
+Controllers using software managed bandwidth accounting maintain
+periodic endpoint bandwidth information in struct 'xhci_interval_bw_table'.
+
+Each root hub port owns a bandwidth table and a list of TT bandwidth
+domains, where each TT has its own bandwidth table. Virtual devices
+reference the bandwidth table of their current bandwidth domain through
+'bw_table' or 'tt_info'.
+
+Historically, resume from S4 reinitialized the entire xHCI driver state,
+which implicitly cleared all bandwidth accounting data. After the
+hibernation resume path was optimized to preserve parts of the driver
+state, virtual devices and TT bandwidth information were freed and
+recreated, but the root hub bandwidth tables were left intact.
+
+As a result, stale bandwidth accounting data could remain in the root
+hub bandwidth tables across hibernation resume, leading to incorrect
+bandwidth calculations after devices were rediscovered.
+
+Fix this by resetting all bandwidth accounting data in xhci_rh_bw_cleanup()
+so that resume starts with a clean bandwidth state, and resetting the total
+active endpoints count.
+
+Fixes: 2a70e5dc0301 ("usb: xhci: optimize resuming from S4 (suspend-to-disk)")
+Reported-by: Harald Judt <h.judt@gmx.at>
+Link: https://bugzilla.kernel.org/show_bug.cgi?id=222071
+Suggested-by: Lovekesh Solanki <lovekeshsolanki00@gmail.com>
+Tested-by: Harald Judt <h.judt@gmx.at>
+Cc: stable <stable@kernel.org>
+Signed-off-by: Niklas Neronin <niklas.neronin@linux.intel.com>
+Signed-off-by: Mathias Nyman <mathias.nyman@linux.intel.com>
+---
+ drivers/usb/host/xhci-mem.c | 16 +++++++++++++++-
+ drivers/usb/host/xhci.c     |  1 +
+ 2 files changed, 16 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/usb/host/xhci-mem.c b/drivers/usb/host/xhci-mem.c
+index af8d4b74c4ba..75577f441cdd 100644
+--- a/drivers/usb/host/xhci-mem.c
++++ b/drivers/usb/host/xhci-mem.c
+@@ -1903,24 +1903,38 @@ EXPORT_SYMBOL_GPL(xhci_remove_secondary_interrupter);
+ void xhci_rh_bw_cleanup(struct xhci_hcd *xhci)
+ {
+ 	struct xhci_root_port_bw_info *rh_bw;
++	struct xhci_interval_bw_table *bw_table;
++	struct xhci_interval_bw *interval_bw;
+ 	struct xhci_tt_bw_info *tt_info, *tt_next;
+ 	struct list_head *eps, *ep, *ep_next;
+ 
+ 	for (int i = 0; i < xhci->max_ports; i++) {
+ 		rh_bw = &xhci->rh_bw[i];
+ 
++		rh_bw->num_active_tts = 0;
+ 		/* Clear and free all TT bandwidth entries */
+ 		list_for_each_entry_safe(tt_info, tt_next, &rh_bw->tts, tt_list) {
+ 			list_del(&tt_info->tt_list);
+ 			kfree(tt_info);
+ 		}
+ 
++		bw_table = &rh_bw->bw_table;
++		bw_table->interval0_esit_payload = 0;
++		bw_table->bw_used = 0;
++		bw_table->ss_bw_in = 0;
++		bw_table->ss_bw_out = 0;
++
+ 		/* Clear per-interval endpoint lists */
+ 		for (int j = 0; j < XHCI_MAX_INTERVAL; j++) {
+-			eps = &rh_bw->bw_table.interval_bw[j].endpoints;
++			interval_bw = &bw_table->interval_bw[j];
++			eps = &interval_bw->endpoints;
+ 
++			interval_bw->num_packets = 0;
+ 			list_for_each_safe(ep, ep_next, eps)
+ 				list_del_init(ep);
++			interval_bw->overhead[LS_OVERHEAD_TYPE] = 0;
++			interval_bw->overhead[FS_OVERHEAD_TYPE] = 0;
++			interval_bw->overhead[HS_OVERHEAD_TYPE] = 0;
+ 		}
+ 	}
+ }
+diff --git a/drivers/usb/host/xhci.c b/drivers/usb/host/xhci.c
+index 94da0268b7b3..a762dd010e8d 100644
+--- a/drivers/usb/host/xhci.c
++++ b/drivers/usb/host/xhci.c
+@@ -1185,6 +1185,7 @@ int xhci_resume(struct xhci_hcd *xhci, bool power_lost, bool is_auto_resume)
+ 		for (int i = xhci->max_slots; i > 0; i--)
+ 			xhci_free_virt_devices_depth_first(xhci, i);
+ 
++		xhci->num_active_eps = 0;
+ 		xhci_rh_bw_cleanup(xhci);
+ 
+ 		xhci->cmd_ring_reserved_trbs = 0;
+From patchwork Thu Nov  5 17:51:06 2026
+Content-Type: text/plain; charset="utf-8"
+MIME-Version: 1.0
+Content-Transfer-Encoding: 7bit
+X-Patchwork-Submitter: Mathias Nyman <mathias.nyman@linux.intel.com>
+X-Patchwork-Id: 14954609
+Authentication-Results: smtp.subspace.kernel.org;
+ arc=none smtp.remote-ip=192.198.163.7
+ARC-Seal: i=1; d=subspace.kernel.org; s=arc20261015; a=rsa-sha256; cv=none;
+	t=1793901095;
+	b=1eEXAYu0thXjwQkA3GMK4V26Rf8WWTwMTmlWmqgURKvZutRAFkuyCRkDECDa9V34+oIo
+	 Vxw4oNCw0wSWHkZEpZ0d7J8xIlq2Rj/oHWUULHXkg2oCijkyNqUeI87uNRdSxb+c2+mlO
+	 dROZB/m5sdgo0xKg76M5XPl3o6mjGupt9bF0DuMKP+zw4LBqfaa0nNa9LFs3KhgSh0+to
+	 SP722P6+xVQs9nK4lNERDF0P9JQP5gS1vTv6SlIYYW8XqP9MQfWoDWSTLG6ELwpzAWI8J
+	 jC+YEvFOnonSUxcdU/UEU9vTRCaJ0Y+0iyGDH92UnEN2c2PWjHIGtsIiikl94rHfq7g==
+ARC-Message-Signature: i=1; d=subspace.kernel.org; s=arc20261015;
+	a=rsa-sha256; c=relaxed/relaxed; t=1793901095;
+	h=DMARC-Filter:DKIM-Signature:X-CSE-ConnectionGUID:X-CSE-MsgGUID:
+	 X-IronPort-AV:X-IronPort-AV:Received:X-CSE-ConnectionGUID:
+	 X-CSE-MsgGUID:X-ExtLoop1:X-IronPort-AV:Received:From:To:Cc:Subject:
+	 Date:Message-ID:X-Mailer:In-Reply-To:References:MIME-Version:
+	 Content-Transfer-Encoding;
+	bh=1db/nTli5/lt7nHOAXoEe32sZN60BigsEFJdVISD2V0=;
+	b=qT3XeKnh3/54nY7U69i0uNa05Q7s4PFAAsgY3I2pNhdlsqHitLZMsUqliy49hcswG9B7
+	 1oDP5oULFygSoHDs6xT28EyPwdDIoRaoDtPQKqiO5+F9gP476P/xWsg9IC9LP69jwbr/Y
+	 GtVf+pDor9nCnDO2Pucb0l/jRQmGT2lzzmne9g7Inzt7gk17OYP0IlsfRLVNkQ8FOZHBP
+	 WIWnICmO8W0oSvv64F+n4t2IvohR/sdRoevcT+q2auONFhFnTwIH9DXHRooLCi6z85kXx
+	 9dimeuBPhy0x7Y8ma7/+ctWs8/Kn8eMd7rdCsQnHyU4jiMwftZWv5lWuk1EuEnBVzVg==
+ARC-Authentication-Results: i=1; smtp.subspace.kernel.org;
+	dmarc=pass header.from=linux.intel.com;
+	spf=pass smtp.mailfrom=linux.intel.com;
+	dkim=pass header.d=intel.com header.i=@intel.com header.a=rsa-sha256
+ header.s=Intel header.b=gBBB2gpp;
+	arc=none smtp.remote-ip=192.198.163.7
+Received: from mgamail.intel.com (mgamail.intel.com [192.198.163.7])
+	(using TLSv1.2 with cipher ECDHE-ECDSA-AES256-GCM-SHA384 (256/256 bits))
+	(No client certificate requested)
+	by smtp.subspace.kernel.org (Postfix) with ESMTPS id 8ECEB606A31B
+	for <linux-usb@vger.kernel.org>; Thu,  5 Nov 2026 17:51:34 +0000 (UTC)
+DMARC-Filter: OpenDMARC Filter v1.4.2 smtp.subspace.kernel.org 8ECEB606A31B
+Authentication-Results: smtp.subspace.kernel.org;
+ dmarc=pass (p=none dis=none) header.from=linux.intel.com
+Authentication-Results: smtp.subspace.kernel.org;
+ spf=pass smtp.mailfrom=linux.intel.com
+Authentication-Results: smtp.subspace.kernel.org;
+	dkim=pass (2048-bit key,
+ unprotected) header.d=intel.com header.i=@intel.com header.a=rsa-sha256
+ header.s=Intel header.b=gBBB2gpp
+DKIM-Signature: v=1; a=rsa-sha256; c=relaxed/simple;
+  d=intel.com; i=@intel.com; q=dns/txt; s=Intel;
+  t=1793901094; x=1825437094;
+  h=from:to:cc:subject:date:message-id:in-reply-to:
+   references:mime-version:content-transfer-encoding;
+  bh=MWS+tQpAHSBrfZoK1MP45GjA6KJrvJU+Lfk0dK/O3TY=;
+  b=gBBB2gppm0KQhBgVVSsqM2FE4ibPweaqx0Mvzm4zc0dDrf6P0S8SBmln
+   qxGJ+bh9Y4JbDflguZoMxRNdM4tB2rSvSrtDF5jtyCINNyuoUh3oYMKDB
+   obaHWX2buR3hQCTCKKKoKQkstPCK0pxKqV94d0Fp4QQPbSsnArHXs8Nvn
+   8GnDpkZWcP+vRHZAxXpPavBlesDMETNFmo70GYrSwITOBQiXCfQGVIF+f
+   Sf462mdbLcVMfkDqRRxGcsuPaHLrAWQ58wXhnKC/Zy6T+BCn42emTB5s7
+   pWxxTgCPZhGq6czRAp+KAsh/r4iERtEAlRVdWBpzinJW5AdxWMkRWvuzQ
+   g==;
+X-CSE-ConnectionGUID: KnT9WWQQTDSokwFrVFw3Og==
+X-CSE-MsgGUID: ogKOj0VQTfOjjoh90CtNxQ==
+X-IronPort-AV: E=McAfee;i="6800,10657,11957"; a="2572576"
+X-IronPort-AV: E=Sophos;i="6.27,197,1787036400";
+   d="scan'208";a="2572576"
+Received: from fmviesa004.fm.intel.com ([10.60.135.144])
+  by fmvoesa101.fm.intel.com with ESMTP/TLS/ECDHE-RSA-AES256-GCM-SHA384;
+ 05 Nov 2026 09:51:34 -0800
+X-CSE-ConnectionGUID: OK/cNc4XTt6VxZLpR0TpXA==
+X-CSE-MsgGUID: vRsFpKaVQKuoysIAaZw3HQ==
+X-ExtLoop1: 1
+X-IronPort-AV: E=Sophos;i="6.27,197,1787036400";
+   d="scan'208";a="7064885"
+Received: from amilburn-desk.amilburn-desk (HELO mnyman-desk.home)
+ ([10.245.244.193])
+  by smtpauth.intel.com with ESMTP/TLS/ECDHE-RSA-AES256-GCM-SHA384;
+ 05 Nov 2026 09:51:33 -0800
+From: Mathias Nyman <mathias.nyman@linux.intel.com>
+To: <gregkh@linuxfoundation.org>
+Cc: <linux-usb@vger.kernel.org>,
+	Niklas Neronin <niklas.neronin@linux.intel.com>,
+	Mathias Nyman <mathias.nyman@linux.intel.com>
+Subject: [PATCH 5/5] usb: xhci: fix 'num_active_eps' accounting on allocation
+ failure
+Date: Thu,  5 Nov 2026 19:51:06 +0200
+Message-ID: <20261105175106.241182-6-mathias.nyman@linux.intel.com>
+X-Mailer: git-send-email 2.43.0
+In-Reply-To: <20261105175106.241182-1-mathias.nyman@linux.intel.com>
+References: <20261105175106.241182-1-mathias.nyman@linux.intel.com>
+X-Mailing-List: linux-usb@vger.kernel.org
+List-Id: <linux-usb.vger.kernel.org>
+List-Post: <mailto:linux-usb@vger.kernel.org>
+List-Help: <mailto:linux-usb+help@vger.kernel.org>
+List-Subscribe: <mailto:linux-usb+subscribe@vger.kernel.org>
+List-Unsubscribe: <mailto:linux-usb+unsubscribe@vger.kernel.org>
+List-Owner: <mailto:linux-usb+owner@vger.kernel.org>
+Precedence: list
+MIME-Version: 1.0
+
+From: Niklas Neronin <niklas.neronin@linux.intel.com>
+
+For controllers affected by XHCI_EP_LIMIT_QUIRK, endpoint resources for
+the default control endpoint are accounted before the virtual device is
+allocated.
+
+If xhci_alloc_virt_device() fails, the slot is disabled and cleanup is
+handled through the Disable Slot completion path. However, because no
+virtual device is installed in 'xhci->devs', the endpoint accounting
+is never released and 'num_active_eps' remains incremented.
+
+As a result, each allocation failure leaks one endpoint from the
+driver's accounting.
+
+Fix this by undoing the endpoint reservation when virtual device
+allocation fails.
+
+Signed-off-by: Niklas Neronin <niklas.neronin@linux.intel.com>
+Signed-off-by: Mathias Nyman <mathias.nyman@linux.intel.com>
+---
+ drivers/usb/host/xhci.c | 5 +++++
+ 1 file changed, 5 insertions(+)
+
+diff --git a/drivers/usb/host/xhci.c b/drivers/usb/host/xhci.c
+index a762dd010e8d..fc1b0a6b0429 100644
+--- a/drivers/usb/host/xhci.c
++++ b/drivers/usb/host/xhci.c
+@@ -4280,6 +4280,11 @@ int xhci_alloc_dev(struct usb_hcd *hcd, struct usb_device *udev)
+ 	 */
+ 	if (!xhci_alloc_virt_device(xhci, slot_id, udev, GFP_NOIO)) {
+ 		xhci_warn(xhci, "Could not allocate xHCI USB device data structures\n");
++		if (xhci->quirks & XHCI_EP_LIMIT_QUIRK) {
++			spin_lock_irqsave(&xhci->lock, flags);
++			xhci->num_active_eps -= 1;
++			spin_unlock_irqrestore(&xhci->lock, flags);
++		}
+ 		goto disable_slot;
+ 	}
+ 	vdev = xhci->devs[slot_id];
+From patchwork Thu Nov 19 21:48:39 2026
+Content-Type: text/plain; charset="utf-8"
+MIME-Version: 1.0
+Content-Transfer-Encoding: 7bit
+X-Patchwork-Submitter: Mathias Nyman <mathias.nyman@linux.intel.com>
+X-Patchwork-Id: 15003306
+Authentication-Results: smtp.subspace.kernel.org;
+ arc=none smtp.remote-ip=198.175.65.17
+ARC-Seal: i=1; d=subspace.kernel.org; s=arc20261015; a=rsa-sha256; cv=none;
+	t=1795124941;
+	b=SIrreNxwlrSVFYaqVRpgvhvfR54raF2LrPo8BrP7+FsdK1+b5WuHuKdNEY9EUseQUvUW
+	 bsnmDeX3en1MP8SXIjU1LSrQiYLri6VepMZNsu6RNf00zRM9882fN8x5AqbRkqaWuFMKK
+	 c4dC52WDeJ8PFyhYmWf+8ElBTwQFwb0XtiRFxXPOLuER/oIhUB+U9swzX865LZbEvje9u
+	 CTN63LY+kF3rasiIReFgk4Ke6c2839gXJKcp4UemAJ2HEdnxoMPDiV7QEaCc5NMDrs8BV
+	 J+aiz2+pRvmm2f3ETAFCEpzR7T7T1ymgOiey23gyTFaSLn1ARetMA6K9ejkmkf7Ws5w==
+ARC-Message-Signature: i=1; d=subspace.kernel.org; s=arc20261015;
+	a=rsa-sha256; c=relaxed/relaxed; t=1795124941;
+	h=DMARC-Filter:DKIM-Signature:X-CSE-ConnectionGUID:X-CSE-MsgGUID:
+	 X-IronPort-AV:X-IronPort-AV:Received:X-CSE-ConnectionGUID:
+	 X-CSE-MsgGUID:X-ExtLoop1:X-IronPort-AV:Received:From:To:Cc:Subject:
+	 Date:Message-ID:X-Mailer:In-Reply-To:References:MIME-Version:
+	 Content-Transfer-Encoding;
+	bh=aAegTjCZMrhwAmOVMES0EpXx9QUPLoDgzU3tCd2jZC0=;
+	b=iXrfT+VONYV+gVW14ymTNs692dvCOE5lwntzAjxXtBkN07c76JYAMIOJNxNucEjtKsJr
+	 E7oaICB0VpbrKIbSP7h5XcBg6wxCqJu+XGwz0fceT9kVFZU1688dbs9XwTXUiG2L4KRGV
+	 blzpews6qlB30Xj5bxzT7f2H4rBG8YigXZp0MoPlO+NhJk2bF9RZXWuuaY9YUeX8Vhu3e
+	 e2B3XPDgQtmtMEg3+qA2Z/JELhJe3pTlvPucPqDyIyhg/RvDCUVeBCveuyTz4UE0ff+V+
+	 j66gNvwyQkvZrYd/QMt+dgUfPqdW5YwPfMMljiD1y+JFhkSABFqCF+ckECyUVAMW+Sw==
+ARC-Authentication-Results: i=1; smtp.subspace.kernel.org;
+	dmarc=pass header.from=linux.intel.com;
+	spf=pass smtp.mailfrom=linux.intel.com;
+	dkim=pass header.d=intel.com header.i=@intel.com header.a=rsa-sha256
+ header.s=Intel header.b=K3lYNhbz;
+	arc=none smtp.remote-ip=198.175.65.17
+Received: from mgamail.intel.com (mgamail.intel.com [198.175.65.17])
+	(using TLSv1.2 with cipher ECDHE-ECDSA-AES256-GCM-SHA384 (256/256 bits))
+	(No client certificate requested)
+	by smtp.subspace.kernel.org (Postfix) with ESMTPS id 0D01760A2602
+	for <linux-usb@vger.kernel.org>; Thu, 19 Nov 2026 21:49:00 +0000 (UTC)
+DMARC-Filter: OpenDMARC Filter v1.4.2 smtp.subspace.kernel.org 0D01760A2602
+Authentication-Results: smtp.subspace.kernel.org;
+ dmarc=pass (p=none dis=none) header.from=linux.intel.com
+Authentication-Results: smtp.subspace.kernel.org;
+ spf=pass smtp.mailfrom=linux.intel.com
+Authentication-Results: smtp.subspace.kernel.org;
+	dkim=pass (2048-bit key) header.d=intel.com header.i=@intel.com
+ header.a=rsa-sha256 header.s=Intel header.b=K3lYNhbz
+DKIM-Signature: v=1; a=rsa-sha256; c=relaxed/simple;
+  d=intel.com; i=@intel.com; q=dns/txt; s=Intel;
+  t=1795124940; x=1826660940;
+  h=from:to:cc:subject:date:message-id:in-reply-to:
+   references:mime-version:content-transfer-encoding;
+  bh=FiHHCdteNrXGN59GuPpqR3KVR8zpo/tPCidHr7UVeBc=;
+  b=K3lYNhbzTSe1w7NzBoTJ9E1A/So9sBVM5kVHVWwNMu7dC/PyQf6pP+kn
+   OaXkiqAXH3y/LojucEnVq6EZB8Q7A/LmLUA3Q70PlvYX+wwFxpCh6ugFI
+   GRWiwwtY/EeyHY3GUM+JV7NQch6dX1ueJmwQBubFxZjyz6BGADDmsfoF0
+   dkTtHdfJIjB0fin49y9QAvLfZ5+Jznq+8qMHxNkaEKrUieYfvYq5GPT6m
+   vF8V8RaUdRNlT7L67u+Ti6mjU32F/UEwZUSMPYVwY+cpSp+e9vQlLz8GW
+   zPPsh+85kcFRoMcgVA1Fd/0P8fbkZH6IRtv+kBinMqEbaWudVIvT0ciDS
+   w==;
+X-CSE-ConnectionGUID: vnuXmYQASIykcsOIsUQWOA==
+X-CSE-MsgGUID: 9zqnx7VLQAG2St32Hss0Vw==
+X-IronPort-AV: E=McAfee;i="6800,10657,11971"; a="4001564"
+X-IronPort-AV: E=Sophos;i="6.27,221,1787036400";
+   d="scan'208";a="4001564"
+Received: from fmviesa007.fm.intel.com ([10.60.135.147])
+  by orvoesa109.jf.intel.com with ESMTP/TLS/ECDHE-RSA-AES256-GCM-SHA384;
+ 19 Nov 2026 13:49:00 -0800
+X-CSE-ConnectionGUID: KfqlPqKbTpCElVkjbpsKuA==
+X-CSE-MsgGUID: 5ZcwyUxDTzq1SlNtMo5y+A==
+X-ExtLoop1: 1
+X-IronPort-AV: E=Sophos;i="6.27,221,1787036400";
+   d="scan'208";a="10889743"
+Received: from amilburn-desk.amilburn-desk (HELO mnyman-desk.intel.com)
+ ([10.245.245.137])
+  by smtpauth.intel.com with ESMTP/TLS/ECDHE-RSA-AES256-GCM-SHA384;
+ 19 Nov 2026 13:48:59 -0800
+From: Mathias Nyman <mathias.nyman@linux.intel.com>
+To: quic_wcheng@quicinc.com,
+	hulianqin@vivo.com,
+	selvarasu.g@samsung.com
+Cc: <linux-usb@vger.kernel.org>,
+	Mathias Nyman <mathias.nyman@linux.intel.com>
+Subject: [[RFT PATCH v2] 1/2] xhci: sideband: avoid use-after-free of stale
+ virt device pointer
+Date: Thu, 19 Nov 2026 23:48:39 +0200
+Message-ID: <20261119214841.1552318-2-mathias.nyman@linux.intel.com>
+X-Mailer: git-send-email 2.43.0
+In-Reply-To: <20261119214841.1552318-1-mathias.nyman@linux.intel.com>
+References: <20261119214841.1552318-1-mathias.nyman@linux.intel.com>
+X-Mailing-List: linux-usb@vger.kernel.org
+List-Id: <linux-usb.vger.kernel.org>
+List-Post: <mailto:linux-usb@vger.kernel.org>
+List-Help: <mailto:linux-usb+help@vger.kernel.org>
+List-Subscribe: <mailto:linux-usb+subscribe@vger.kernel.org>
+List-Unsubscribe: <mailto:linux-usb+unsubscribe@vger.kernel.org>
+List-Owner: <mailto:linux-usb+owner@vger.kernel.org>
+Precedence: list
+MIME-Version: 1.0
+
+The sideband structure caches vdev, an xhci_virt_device pointer that
+the xhci driver may free and reallocate while the sideband is still
+registered, leaving the sideband with a dangling sb->vdev pointer.
+
+This can happen during resume, either when the xhci driver detects xHC
+power loss and resets the xHC, freeing all virt devices without
+informing class drivers, or during reset-resume when usb core
+re-enumerates the device and xhci frees and allocates a new virt device.
+
+Store the usb_device pointer (udev) instead. It stays valid across
+reset-resume and xHC reset.
+Look up the current virt device and ensure it still points to this
+sideband before using and dereferencing it in sideband API calls.
+
+Make sure xhci_sideband_unregister() works properly when called with
+an invalid vdev. Don't dereference it, or ask the xHC to stop non-existing
+endpoints, but make sure the sideband is properly freed.
+Fail other relevant sideband API calls that would access an invalid
+vdev.
+
+This solution isn't airtight. It only validates vdev when entering
+sideband API functions. It does not serialize the sideband API
+functions against the code in the xhci driver that reallocates vdev,
+so vdev may still be freed in the middle of a sideband call. It's still
+a big improvement and a first step in resolving this.
+
+The following patch starts working on the serialization.
+
+Fixes: de66754e9f80 ("xhci: sideband: add initial api to register a secondary interrupter entity")
+Signed-off-by: Mathias Nyman <mathias.nyman@linux.intel.com>
+Reviewed-by: Selvarasu Ganesan <selvarasu.g@samsung.com>
+---
+ drivers/usb/host/xhci-sideband.c  | 46 +++++++++++++++++++++----------
+ include/linux/usb/xhci-sideband.h |  4 +--
+ 2 files changed, 34 insertions(+), 16 deletions(-)
+
+diff --git a/drivers/usb/host/xhci-sideband.c b/drivers/usb/host/xhci-sideband.c
+index a5deeee4d5dc..e4dd298b80f1 100644
+--- a/drivers/usb/host/xhci-sideband.c
++++ b/drivers/usb/host/xhci-sideband.c
+@@ -75,6 +75,22 @@ xhci_ring_to_sgtable(struct xhci_sideband *sb, struct xhci_ring *ring)
+ 	return NULL;
+ }
+ 
++/* Return the current vdev of sb->udev, or NULL if it was freed or reallocated */
++static struct xhci_virt_device *
++sideband_to_vdev(struct xhci_sideband *sb)
++{
++	struct xhci_virt_device *vdev;
++
++	if (!sb->udev || !sb->udev->slot_id)
++		return NULL;
++
++	vdev = sb->xhci->devs[sb->udev->slot_id];
++	if (vdev && vdev->sideband == sb)
++		return vdev;
++
++	return NULL;
++}
++
+ /* Caller must hold sb->mutex */
+ static void
+ __xhci_sideband_remove_endpoint(struct xhci_sideband *sb, struct xhci_virt_ep *ep)
+@@ -146,16 +162,18 @@ int
+ xhci_sideband_add_endpoint(struct xhci_sideband *sb,
+ 			   struct usb_host_endpoint *host_ep)
+ {
++	struct xhci_virt_device *vdev;
+ 	struct xhci_virt_ep *ep;
+ 	unsigned int ep_index;
+ 
+ 	guard(mutex)(&sb->mutex);
+ 
+-	if (!sb->vdev)
++	vdev = sideband_to_vdev(sb);
++	if (!vdev)
+ 		return -ENODEV;
+ 
+ 	ep_index = xhci_get_endpoint_index(&host_ep->desc);
+-	ep = &sb->vdev->eps[ep_index];
++	ep = &vdev->eps[ep_index];
+ 
+ 	if (ep->ep_state & EP_HAS_STREAMS)
+ 		return -EINVAL;
+@@ -202,9 +220,10 @@ xhci_sideband_remove_endpoint(struct xhci_sideband *sb,
+ 	ep_index = xhci_get_endpoint_index(&host_ep->desc);
+ 	ep = sb->eps[ep_index];
+ 
+-	if (!ep || !ep->sideband || ep->sideband != sb)
++	if (!sideband_to_vdev(sb) || !ep || ep->sideband != sb) {
++		sb->eps[ep_index] = NULL;
+ 		return -ENODEV;
+-
++	}
+ 	__xhci_sideband_remove_endpoint(sb, ep);
+ 
+ 	return 0;
+@@ -221,7 +240,7 @@ xhci_sideband_stop_endpoint(struct xhci_sideband *sb,
+ 	ep_index = xhci_get_endpoint_index(&host_ep->desc);
+ 	ep = sb->eps[ep_index];
+ 
+-	if (!ep || !ep->sideband || ep->sideband != sb)
++	if (!sideband_to_vdev(sb) || !ep || ep->sideband != sb)
+ 		return -EINVAL;
+ 
+ 	return xhci_stop_endpoint_sync(sb->xhci, ep, 0, GFP_KERNEL);
+@@ -251,7 +270,7 @@ xhci_sideband_get_endpoint_buffer(struct xhci_sideband *sb,
+ 	ep_index = xhci_get_endpoint_index(&host_ep->desc);
+ 	ep = sb->eps[ep_index];
+ 
+-	if (!ep || !ep->ring || !ep->sideband || ep->sideband != sb)
++	if (!sideband_to_vdev(sb) || !ep || !ep->ring || ep->sideband != sb)
+ 		return NULL;
+ 
+ 	return xhci_ring_to_sgtable(sb, ep->ring);
+@@ -329,7 +348,7 @@ xhci_sideband_create_interrupter(struct xhci_sideband *sb, int num_seg,
+ 
+ 	guard(mutex)(&sb->mutex);
+ 
+-	if (!sb->vdev)
++	if (!sideband_to_vdev(sb))
+ 		return -ENODEV;
+ 
+ 	if (sb->ir)
+@@ -436,7 +455,7 @@ xhci_sideband_register(struct usb_interface *intf, enum xhci_sideband_type type,
+ 	}
+ 
+ 	sb->xhci = xhci;
+-	sb->vdev = vdev;
++	sb->udev = udev;
+ 	sb->intf = intf;
+ 	sb->type = type;
+ 	sb->notify_client = notify_client;
+@@ -471,22 +490,21 @@ xhci_sideband_unregister(struct xhci_sideband *sb)
+ 	xhci = sb->xhci;
+ 
+ 	scoped_guard(mutex, &sb->mutex) {
+-		vdev = sb->vdev;
+-		if (!vdev)
+-			return;
++		vdev = sideband_to_vdev(sb);
+ 
+ 		for (i = 0; i < EP_CTX_PER_DEV; i++)
+-			if (sb->eps[i])
++			if (vdev && sb->eps[i])
+ 				__xhci_sideband_remove_endpoint(sb, sb->eps[i]);
+ 
+ 		__xhci_sideband_remove_interrupter(sb);
+ 
+-		sb->vdev = NULL;
++		sb->udev = NULL;
+ 	}
+ 
+ 	spin_lock_irq(&xhci->lock);
+ 	sb->xhci = NULL;
+-	vdev->sideband = NULL;
++	if (vdev)
++		vdev->sideband = NULL;
+ 	spin_unlock_irq(&xhci->lock);
+ 
+ 	kfree(sb);
+diff --git a/include/linux/usb/xhci-sideband.h b/include/linux/usb/xhci-sideband.h
+index 005257085dcb..2d153cb57831 100644
+--- a/include/linux/usb/xhci-sideband.h
++++ b/include/linux/usb/xhci-sideband.h
+@@ -39,7 +39,7 @@ struct xhci_sideband_event {
+ /**
+  * struct xhci_sideband - representation of a sideband accessed usb device.
+  * @xhci: The xhci host controller the usb device is connected to
+- * @vdev: the usb device accessed via sideband
++ * @udev: the usb device accessed via sideband
+  * @eps: array of endpoints controlled via sideband
+  * @ir: event handling and buffer for sideband accessed device
+  * @type: xHCI sideband type
+@@ -51,7 +51,7 @@ struct xhci_sideband_event {
+  */
+ struct xhci_sideband {
+ 	struct xhci_hcd                 *xhci;
+-	struct xhci_virt_device         *vdev;
++	struct usb_device		*udev;
+ 	struct xhci_virt_ep             *eps[EP_CTX_PER_DEV];
+ 	struct xhci_interrupter         *ir;
+ 	enum xhci_sideband_type		type;
+From patchwork Thu Nov 19 21:48:40 2026
+Content-Type: text/plain; charset="utf-8"
+MIME-Version: 1.0
+Content-Transfer-Encoding: 7bit
+X-Patchwork-Submitter: Mathias Nyman <mathias.nyman@linux.intel.com>
+X-Patchwork-Id: 15003307
+Authentication-Results: smtp.subspace.kernel.org;
+ arc=none smtp.remote-ip=198.175.65.17
+ARC-Seal: i=1; d=subspace.kernel.org; s=arc20261015; a=rsa-sha256; cv=none;
+	t=1795124942;
+	b=MvpURP7rhbEmaMdW1GlS/MdwumJVgkfe++YUTv6BYsg6ryOX2yD8kPdM4nlWLyp7O9hu
+	 z3xt1qow+p/M83sdrzua2Mbt5jjQDHNQA03quKA5OPBz6/He7vGrOF5dqlX8DNvSxjW1u
+	 mvP/n5yiNTQz6BxhmsigbLoRSgCsEvLoZK2+omuJXoNzCryuZMjYJzvYDth0G19lA1qaN
+	 66MAXPiKkIY7TnKbmPpZHuNK1jUmwnbOJQOdbc+fZVRkTgj+6zqD5S2hNDwp/4TO5sT5g
+	 PUiX/pcQKbtwMvzfaUSmU3WoKiD+JwpBAH3EvOAJ7183EHiPqq2KJ1510sPLSRPP1Hg==
+ARC-Message-Signature: i=1; d=subspace.kernel.org; s=arc20261015;
+	a=rsa-sha256; c=relaxed/relaxed; t=1795124942;
+	h=DMARC-Filter:DKIM-Signature:X-CSE-ConnectionGUID:X-CSE-MsgGUID:
+	 X-IronPort-AV:X-IronPort-AV:Received:X-CSE-ConnectionGUID:
+	 X-CSE-MsgGUID:X-ExtLoop1:X-IronPort-AV:Received:From:To:Cc:Subject:
+	 Date:Message-ID:X-Mailer:In-Reply-To:References:MIME-Version:
+	 Content-Transfer-Encoding;
+	bh=vMf4Fea53hcmIoasn2gHUW/2JJPK4tE0y4ohbNs73k0=;
+	b=fmSilMz+b2cKYzQqvgFXxdFI+jX71b4VWVc9Yw1YIVonrkdGmKyJs1wh32Gv95cu4UMf
+	 jMnNd26LVwgiKygzYNPXcVEGZir2hScifbBe6E779+62qpM2crrDC+0qVYAr3Lsq9tHl1
+	 tQQIguCNCzsHsKGZ9N9eKMrhsaGDNBvvRYtZ4KQiP9Hif/wjnp7BucYAjbG5Lz5TyPt0u
+	 cnSaqATtFTa9n0HK+URcrcz+FjTdku4n5pV3mS+ItfIAkxfSwU/zpex4qIcAO8PrRRHZl
+	 65BaA3EN/2LeHwmXmBdpaeFFiPK14U/m+1k1E+xOzQhnod932t+zZj5DFePMDRKK9eg==
+ARC-Authentication-Results: i=1; smtp.subspace.kernel.org;
+	dmarc=pass header.from=linux.intel.com;
+	spf=pass smtp.mailfrom=linux.intel.com;
+	dkim=pass header.d=intel.com header.i=@intel.com header.a=rsa-sha256
+ header.s=Intel header.b=CKDWAHi2;
+	arc=none smtp.remote-ip=198.175.65.17
+Received: from mgamail.intel.com (mgamail.intel.com [198.175.65.17])
+	(using TLSv1.2 with cipher ECDHE-ECDSA-AES256-GCM-SHA384 (256/256 bits))
+	(No client certificate requested)
+	by smtp.subspace.kernel.org (Postfix) with ESMTPS id 30026606A33A
+	for <linux-usb@vger.kernel.org>; Thu, 19 Nov 2026 21:49:02 +0000 (UTC)
+DMARC-Filter: OpenDMARC Filter v1.4.2 smtp.subspace.kernel.org 30026606A33A
+Authentication-Results: smtp.subspace.kernel.org;
+ dmarc=pass (p=none dis=none) header.from=linux.intel.com
+Authentication-Results: smtp.subspace.kernel.org;
+ spf=pass smtp.mailfrom=linux.intel.com
+Authentication-Results: smtp.subspace.kernel.org;
+	dkim=pass (2048-bit key) header.d=intel.com header.i=@intel.com
+ header.a=rsa-sha256 header.s=Intel header.b=CKDWAHi2
+DKIM-Signature: v=1; a=rsa-sha256; c=relaxed/simple;
+  d=intel.com; i=@intel.com; q=dns/txt; s=Intel;
+  t=1795124942; x=1826660942;
+  h=from:to:cc:subject:date:message-id:in-reply-to:
+   references:mime-version:content-transfer-encoding;
+  bh=8qt+Z+rg2o3gQTktDQokoYz0SEguDri+eaapiuJq+3c=;
+  b=CKDWAHi22zQYCgNBBw7aqaI7eFCzX/Ykcfta0IbXPgKTT7EFY81sC9/L
+   MqpjJGDqTaan9IeqNEYJ25PCKk7pFKYI5OiqweNZL9TFUki7a+GbRN79h
+   Jv4hMBmdZlqXYJ8Rvd1xv4o8KA4eCLPgG5iCiHhmlCkx5y4YEUSE56HR5
+   LFWtMxewKQ974ria30EMjOX8JyaEnko49GJdsXVomxPPg7mJh1LH9FyNg
+   VnuH5VLV0/lGZUgwhxAH9cuuJP2xahv1asnhbdgHWYnqE8Ei7eUYRnR/0
+   xdt8ZbJxkJM4sT0l8q2S+ZSjNqjMfHOUBka06bsCNibsJem/DxadzfK22
+   g==;
+X-CSE-ConnectionGUID: NxJSjntMTgiCiSCu7fDrOg==
+X-CSE-MsgGUID: w4Rc1RmfToKWznsJqW8e1Q==
+X-IronPort-AV: E=McAfee;i="6800,10657,11971"; a="4001569"
+X-IronPort-AV: E=Sophos;i="6.27,221,1787036400";
+   d="scan'208";a="4001569"
+Received: from fmviesa007.fm.intel.com ([10.60.135.147])
+  by orvoesa109.jf.intel.com with ESMTP/TLS/ECDHE-RSA-AES256-GCM-SHA384;
+ 19 Nov 2026 13:49:02 -0800
+X-CSE-ConnectionGUID: xrh1EhxDRWeHhsUSlRZjtQ==
+X-CSE-MsgGUID: eYDFYjHFSFijZ+HcaGLC+A==
+X-ExtLoop1: 1
+X-IronPort-AV: E=Sophos;i="6.27,221,1787036400";
+   d="scan'208";a="10889744"
+Received: from amilburn-desk.amilburn-desk (HELO mnyman-desk.intel.com)
+ ([10.245.245.137])
+  by smtpauth.intel.com with ESMTP/TLS/ECDHE-RSA-AES256-GCM-SHA384;
+ 19 Nov 2026 13:49:00 -0800
+From: Mathias Nyman <mathias.nyman@linux.intel.com>
+To: quic_wcheng@quicinc.com,
+	hulianqin@vivo.com,
+	selvarasu.g@samsung.com
+Cc: <linux-usb@vger.kernel.org>,
+	Mathias Nyman <mathias.nyman@linux.intel.com>
+Subject: [[RFT PATCH v2] 2/2] xhci: sideband: check virt device under xhci
+ lock when stopping endpoints
+Date: Thu, 19 Nov 2026 23:48:40 +0200
+Message-ID: <20261119214841.1552318-3-mathias.nyman@linux.intel.com>
+X-Mailer: git-send-email 2.43.0
+In-Reply-To: <20261119214841.1552318-1-mathias.nyman@linux.intel.com>
+References: <20261119214841.1552318-1-mathias.nyman@linux.intel.com>
+X-Mailing-List: linux-usb@vger.kernel.org
+List-Id: <linux-usb.vger.kernel.org>
+List-Post: <mailto:linux-usb@vger.kernel.org>
+List-Help: <mailto:linux-usb+help@vger.kernel.org>
+List-Subscribe: <mailto:linux-usb+subscribe@vger.kernel.org>
+List-Unsubscribe: <mailto:linux-usb+unsubscribe@vger.kernel.org>
+List-Owner: <mailto:linux-usb+owner@vger.kernel.org>
+Precedence: list
+MIME-Version: 1.0
+
+Start work to protect sideband API functions against the xhci driver
+freeing or reallocating the virt device (vdev) in the middle of an API
+call.
+
+Make the following sideband API calls hold xhci->lock while validating
+the vdev and its endpoint, and while queueing the stop endpoint command:
+
+xhci_sideband_unregister()
+xhci_sideband_stop_endpoint()
+xhci_sideband_remove_endpoint()
+
+Locking changes are still needed in several xhci 'core' driver vdev free
+paths before the above calls are fully serialized against vdev free.
+Cases involve xHC reset in resume, enumeration retry, and reset-resume.
+
+Move the stop endpoint code from xhci_stop_endpoint_sync() in xhci.c to
+a new sideband_stop_endpoint_sync() helper in xhci-sideband.c.
+
+xhci_stop_endpoint_sync() has no other users, so remove it.
+
+Also take sb->mutex in xhci_sideband_stop_endpoint(), and keep holding
+it in xhci_sideband_unregister() until the sideband is detached from the
+vdev.
+
+Fixes: de66754e9f80 ("xhci: sideband: add initial api to register a secondary interrupter entity")
+Signed-off-by: Mathias Nyman <mathias.nyman@linux.intel.com>
+Reviewed-by: Selvarasu Ganesan <selvarasu.g@samsung.com>
+---
+ drivers/usb/host/xhci-sideband.c | 121 ++++++++++++++++++++++---------
+ drivers/usb/host/xhci.c          |  55 --------------
+ drivers/usb/host/xhci.h          |   2 -
+ 3 files changed, 87 insertions(+), 91 deletions(-)
+
+diff --git a/drivers/usb/host/xhci-sideband.c b/drivers/usb/host/xhci-sideband.c
+index e4dd298b80f1..6f7712f95033 100644
+--- a/drivers/usb/host/xhci-sideband.c
++++ b/drivers/usb/host/xhci-sideband.c
+@@ -91,21 +91,79 @@ sideband_to_vdev(struct xhci_sideband *sb)
+ 	return NULL;
+ }
+ 
+-/* Caller must hold sb->mutex */
+-static void
+-__xhci_sideband_remove_endpoint(struct xhci_sideband *sb, struct xhci_virt_ep *ep)
++/*
++ * Synchronous xHCI stop endpoint helper. Issues a stop endpoint command and
++ * waits for the command completion before returning. This does not call
++ * xhci_handle_cmd_stop_ep(), which has additional handling for 'context error'
++ * cases, along with transfer ring cleanup.
++ *
++ * Caller must hold sb->mutex
++ */
++static int
++sideband_stop_endpoint_sync(struct xhci_sideband *sb, unsigned int ep_index,
++			    bool remove)
+ {
++	struct xhci_virt_device *vdev;
++	struct xhci_command *cmd;
++	struct xhci_virt_ep *ep;
++	struct xhci_ep_ctx *ctx;
++	unsigned long flags;
++	int ret = -ENODEV;
++
+ 	lockdep_assert_held(&sb->mutex);
+ 
+-	/*
+-	 * Issue a stop endpoint command when an endpoint is removed.
+-	 * The stop ep cmd handler will handle the ring cleanup.
+-	 */
+-	xhci_stop_endpoint_sync(sb->xhci, ep, 0, GFP_KERNEL);
++	cmd = xhci_alloc_command(sb->xhci, true, GFP_KERNEL);
++
++	spin_lock_irqsave(&sb->xhci->lock, flags);
++
++	vdev = sideband_to_vdev(sb);
++	ep = sb->eps[ep_index];
++
++	/* validate that xhci didn't reallocate vdev during reset or resume */
++	if (!vdev || !ep || ep->sideband != sb)
++		goto out_unlock;
++
++	if (remove) {
++		ep->sideband = NULL;
++		ep->no_pool_alloc = false;
++		/* endpoint is removed, not running is not an error */
++		ret = 0;
++	}
++
++	if (!ep->ring)
++		goto out_unlock;
++
++	/* Stop the endpoint if it's running */
++	ctx = xhci_get_ep_ctx(sb->xhci, vdev->out_ctx, ep_index);
++	if (GET_EP_CTX_STATE(ctx) == EP_STATE_RUNNING) {
++		if (!cmd) {
++			ret = -ENOMEM;
++			goto out_unlock;
++		}
++		ret = xhci_queue_stop_endpoint(sb->xhci, cmd, vdev->slot_id,
++					       ep_index, 0);
++		if (ret)
++			goto out_unlock;
++
++		xhci_ring_cmd_db(sb->xhci);
++		spin_unlock_irqrestore(&sb->xhci->lock, flags);
++		wait_for_completion(cmd->completion);
++
++		if (cmd->status == COMP_COMMAND_ABORTED ||
++		    cmd->status == COMP_COMMAND_RING_STOPPED) {
++			xhci_warn(sb->xhci, "Timeout while waiting for stop endpoint command\n");
++			ret = -ETIME;
++		}
++		xhci_free_command(sb->xhci, cmd);
++		return ret;
++	}
+ 
+-	ep->sideband = NULL;
+-	ep->no_pool_alloc = false;
+-	sb->eps[ep->ep_index] = NULL;
++out_unlock:
++	spin_unlock_irqrestore(&sb->xhci->lock, flags);
++	if (cmd)
++		xhci_free_command(sb->xhci, cmd);
++
++	return ret;
+ }
+ 
+ /* Caller must hold sb->mutex */
+@@ -212,21 +270,17 @@ int
+ xhci_sideband_remove_endpoint(struct xhci_sideband *sb,
+ 			      struct usb_host_endpoint *host_ep)
+ {
+-	struct xhci_virt_ep *ep;
+ 	unsigned int ep_index;
++	int ret;
+ 
+ 	guard(mutex)(&sb->mutex);
+ 
+ 	ep_index = xhci_get_endpoint_index(&host_ep->desc);
+-	ep = sb->eps[ep_index];
+ 
+-	if (!sideband_to_vdev(sb) || !ep || ep->sideband != sb) {
+-		sb->eps[ep_index] = NULL;
+-		return -ENODEV;
+-	}
+-	__xhci_sideband_remove_endpoint(sb, ep);
++	ret = sideband_stop_endpoint_sync(sb, ep_index, true);
++	sb->eps[ep_index] = NULL;
+ 
+-	return 0;
++	return ret;
+ }
+ EXPORT_SYMBOL_GPL(xhci_sideband_remove_endpoint);
+ 
+@@ -234,16 +288,13 @@ int
+ xhci_sideband_stop_endpoint(struct xhci_sideband *sb,
+ 			    struct usb_host_endpoint *host_ep)
+ {
+-	struct xhci_virt_ep *ep;
+ 	unsigned int ep_index;
+ 
+-	ep_index = xhci_get_endpoint_index(&host_ep->desc);
+-	ep = sb->eps[ep_index];
++	guard(mutex)(&sb->mutex);
+ 
+-	if (!sideband_to_vdev(sb) || !ep || ep->sideband != sb)
+-		return -EINVAL;
++	ep_index = xhci_get_endpoint_index(&host_ep->desc);
+ 
+-	return xhci_stop_endpoint_sync(sb->xhci, ep, 0, GFP_KERNEL);
++	return sideband_stop_endpoint_sync(sb, ep_index, false);
+ }
+ EXPORT_SYMBOL_GPL(xhci_sideband_stop_endpoint);
+ 
+@@ -489,24 +540,26 @@ xhci_sideband_unregister(struct xhci_sideband *sb)
+ 
+ 	xhci = sb->xhci;
+ 
+-	scoped_guard(mutex, &sb->mutex) {
+-		vdev = sideband_to_vdev(sb);
+-
+-		for (i = 0; i < EP_CTX_PER_DEV; i++)
+-			if (vdev && sb->eps[i])
+-				__xhci_sideband_remove_endpoint(sb, sb->eps[i]);
++	mutex_lock(&sb->mutex);
+ 
+-		__xhci_sideband_remove_interrupter(sb);
+-
+-		sb->udev = NULL;
++	for (i = 0; i < EP_CTX_PER_DEV; i++) {
++		if (sb->eps[i]) {
++			sideband_stop_endpoint_sync(sb, i, true);
++			sb->eps[i] = NULL;
++		}
+ 	}
++	__xhci_sideband_remove_interrupter(sb);
+ 
+ 	spin_lock_irq(&xhci->lock);
+-	sb->xhci = NULL;
++	vdev = sideband_to_vdev(sb);
+ 	if (vdev)
+ 		vdev->sideband = NULL;
++	sb->udev = NULL;
++	sb->xhci = NULL;
+ 	spin_unlock_irq(&xhci->lock);
+ 
++	mutex_unlock(&sb->mutex);
++
+ 	kfree(sb);
+ }
+ EXPORT_SYMBOL_GPL(xhci_sideband_unregister);
+diff --git a/drivers/usb/host/xhci.c b/drivers/usb/host/xhci.c
+index 30ac1bc4559b..bcb482795bbc 100644
+--- a/drivers/usb/host/xhci.c
++++ b/drivers/usb/host/xhci.c
+@@ -2883,61 +2883,6 @@ static int xhci_reserve_bandwidth(struct xhci_hcd *xhci,
+ 	return -ENOMEM;
+ }
+ 
+-/*
+- * Synchronous XHCI stop endpoint helper.  Issues the stop endpoint command and
+- * waits for the command completion before returning.  This does not call
+- * xhci_handle_cmd_stop_ep(), which has additional handling for 'context error'
+- * cases, along with transfer ring cleanup.
+- *
+- * xhci_stop_endpoint_sync() is intended to be utilized by clients that manage
+- * their own transfer ring, such as offload situations.
+- */
+-int xhci_stop_endpoint_sync(struct xhci_hcd *xhci, struct xhci_virt_ep *ep, int suspend,
+-			    gfp_t gfp_flags)
+-{
+-	struct xhci_command *command;
+-	struct xhci_ep_ctx *ep_ctx;
+-	unsigned long flags;
+-	int ret = -ENODEV;
+-
+-	command = xhci_alloc_command(xhci, true, gfp_flags);
+-	if (!command)
+-		return -ENOMEM;
+-
+-	spin_lock_irqsave(&xhci->lock, flags);
+-
+-	/* make sure endpoint exists and is running before stopping it */
+-	if (ep->ring) {
+-		ep_ctx = xhci_get_ep_ctx(xhci, ep->vdev->out_ctx, ep->ep_index);
+-		if (GET_EP_CTX_STATE(ep_ctx) == EP_STATE_RUNNING)
+-			ret = xhci_queue_stop_endpoint(xhci, command,
+-						       ep->vdev->slot_id,
+-						       ep->ep_index, suspend);
+-	}
+-
+-	if (ret < 0) {
+-		spin_unlock_irqrestore(&xhci->lock, flags);
+-		goto out;
+-	}
+-
+-	xhci_ring_cmd_db(xhci);
+-	spin_unlock_irqrestore(&xhci->lock, flags);
+-
+-	wait_for_completion(command->completion);
+-
+-	/* No handling for COMP_CONTEXT_STATE_ERROR done at command completion*/
+-	if (command->status == COMP_COMMAND_ABORTED ||
+-	    command->status == COMP_COMMAND_RING_STOPPED) {
+-		xhci_warn(xhci, "Timeout while waiting for stop endpoint command\n");
+-		ret = -ETIME;
+-	}
+-out:
+-	xhci_free_command(xhci, command);
+-
+-	return ret;
+-}
+-EXPORT_SYMBOL_GPL(xhci_stop_endpoint_sync);
+-
+ /*
+  * xhci_usb_endpoint_maxp - get endpoint max packet size
+  * @host_ep: USB host endpoint to be checked
+diff --git a/drivers/usb/host/xhci.h b/drivers/usb/host/xhci.h
+index ec4bfeb4887c..6201b6b24252 100644
+--- a/drivers/usb/host/xhci.h
++++ b/drivers/usb/host/xhci.h
+@@ -1963,8 +1963,6 @@ void xhci_cleanup_command_queue(struct xhci_hcd *xhci);
+ void inc_deq(struct xhci_hcd *xhci, struct xhci_ring *ring);
+ unsigned int count_trbs(u64 addr, u64 len);
+ unsigned int xhci_num_trbs_free(struct xhci_ring *ring);
+-int xhci_stop_endpoint_sync(struct xhci_hcd *xhci, struct xhci_virt_ep *ep,
+-			    int suspend, gfp_t gfp_flags);
+ void xhci_process_cancelled_tds(struct xhci_hcd *xhci, struct xhci_virt_ep *ep);
+ void xhci_update_erst_dequeue(struct xhci_hcd *xhci,
+ 			      struct xhci_interrupter *ir,

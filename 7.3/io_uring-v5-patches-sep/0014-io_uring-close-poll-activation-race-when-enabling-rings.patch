@@ -1,0 +1,416 @@
+From patchwork Fri Dec  4 17:47:09 2026
+Content-Type: text/plain; charset="utf-8"
+MIME-Version: 1.0
+Content-Transfer-Encoding: 7bit
+X-Patchwork-Submitter: Andrea Parri <parri.andrea@gmail.com>
+X-Patchwork-Id: 15055724
+Authentication-Results: smtp.subspace.kernel.org;
+ arc=none smtp.remote-ip=209.85.221.45
+ARC-Seal: i=1; d=subspace.kernel.org; s=arc20261015; a=rsa-sha256; cv=none;
+	t=1796406452;
+	b=OqJsfKnCAyQsUH9C37Ov4y8Z07P2kcAm/UtjrBEOnT+vzBhqImvincJWThFg0PmV+6Tf
+	 QDNFn2hqI8EytfDH5GGmnkJosMaaH+MBgQRe/Sg7NluSJJRg0BvVaKrgMPuofaLe3PDS3
+	 EVqaS6IRZNuYqVq4vlEavtPeT5gsCBtX/DemE6AUqc77J6t6DHEP5phCwdL7uE5VR/sre
+	 5Ze5BW0uoAqElWGMk+eRSZLwfSQDYEpmqa1pO6sQY0/9t3gr00eFLAmWCW7Ig7HcCaVjE
+	 5CkD2IkJDnE9qiOHgJTerAOoaH4CDW3N9kfB6Z98xjw9j7i3Cuut/IkWHDeKgLLVDEA==
+ARC-Message-Signature: i=1; d=subspace.kernel.org; s=arc20261015;
+	a=rsa-sha256; c=relaxed/relaxed; t=1796406452;
+	h=DMARC-Filter:Received:DKIM-Signature:X-Google-DKIM-Signature:
+	 X-Forwarded-Encrypted:X-Gm-Message-State:X-Gm-Gg:X-Received:Received:
+	 From:To:Cc:Subject:Date:Message-ID:X-Mailer:MIME-Version:
+	 Content-Transfer-Encoding;
+	bh=/g+NFQqCEG7FFA/rdohh+FAnepBPi9Q0noy9s+RDoO4=;
+	b=cp3CY2dRpgCmoRtNaClonx5U82p7Xh8O2b7cideIS4y5/gJFbeFNw96Jd3hO+YwkLAuD
+	 ksz9cRicjbYFTnXEa5lWH5g76FUzIpstisATF24D+4k9bDAnDXMyRR3tGMmbyLN/WRnvl
+	 +e1aSe4FjRDzMn/B/y8yXrhFlRNpsQcLSAO1djGMeCfddLLEiG1veypd8cnjNC9GI9LFc
+	 ktGXetzaPR+Wvf10zzoA6A+BMUONluUQQc9RGjpx9RJtu1wrImJEhGETFcry5Jlb0nBUX
+	 sMNIKMfUvuDdqiSAqQZbq/zPMa53YLd5WdWIFLOh9amn4bqgZ9fPjq5iVmXOy6jmtng==
+ARC-Authentication-Results: i=1; smtp.subspace.kernel.org;
+	dmarc=pass header.from=gmail.com;
+	spf=pass smtp.mailfrom=gmail.com;
+	dkim=pass header.d=gmail.com header.i=@gmail.com header.a=rsa-sha256
+ header.s=20260707 header.b=015a9BW9;
+	arc=none smtp.remote-ip=209.85.221.45
+Received: from mail-wr1-f45.google.com (mail-wr1-f45.google.com
+ [209.85.221.45])
+	(using TLSv1.3 with cipher TLS_AES_128_GCM_SHA256 (128/128 bits)
+	 key-exchange X25519 server-signature ECDSA (prime256v1) server-digest
+ SHA256)
+	(No client certificate requested)
+	by smtp.subspace.kernel.org (Postfix) with ESMTPS id 9BE74606A32C
+	for <io-uring@vger.kernel.org>; Fri,  4 Dec 2026 17:47:31 +0000 (UTC)
+DMARC-Filter: OpenDMARC Filter v1.4.2 smtp.subspace.kernel.org 9BE74606A32C
+Authentication-Results: smtp.subspace.kernel.org;
+ dmarc=pass (p=none dis=none) header.from=gmail.com
+Authentication-Results: smtp.subspace.kernel.org;
+ spf=pass smtp.mailfrom=gmail.com
+Authentication-Results: smtp.subspace.kernel.org;
+	dkim=pass (2048-bit key) header.d=gmail.com header.i=@gmail.com
+ header.a=rsa-sha256 header.s=20260707 header.b=015a9BW9
+Received: by mail-wr1-f45.google.com with SMTP id
+ ffacd0b85a97d-4a357b1c649so731235f8f.3
+        for <io-uring@vger.kernel.org>; Fri, 04 Dec 2026 09:47:31 -0800 (PST)
+DKIM-Signature: v=1; a=rsa-sha256; c=relaxed/relaxed;
+        d=gmail.com; s=20260707; t=1796406450; x=1797011250;
+ darn=vger.kernel.org;
+        h=content-transfer-encoding:mime-version:message-id:date:subject:cc
+         :to:from:from:to:cc:subject:date:message-id:reply-to:content-type;
+        bh=/g+NFQqCEG7FFA/rdohh+FAnepBPi9Q0noy9s+RDoO4=;
+        b=015a9BW9IVc0R0zJEAEx7KxaQgamabw1SjD4Ywp4ixRw87RlxaB6SiRh1UUzMugBr/
+         npt6h2wOlFob6aMjVb9IcRoHJ6ukcQvOWD4FQ1vnZEFNorLEIl3lpEyTwF2iARZwq5e8
+         yHILSAWPShvzl1g9rqgVnz0qwFJC+3X5MbEJEmGHpw1cXL0mPT4VbAojNf8yrwVP58L7
+         +nXiIXiq7xm5IUgYH3ugfRwH4HJH0pqsHUacPQcVURBmT+sjZCzX0ZMB7RtuQuVIVjas
+         m/rWmPgWtQ0G1mIRK9WVwPvMZJL7AR9T0O5MKudZGUmKkXHwZA8LiNyGugPWvLtUgwK/
+         bYxA==
+X-Google-DKIM-Signature: v=1; a=rsa-sha256; c=relaxed/relaxed;
+        d=1e100.net; s=20260707; t=1796406450; x=1797011250;
+        h=content-transfer-encoding:mime-version:message-id:date:subject:cc
+         :to:from:x-gm-gg:x-gm-message-state:from:to:cc:subject:date
+         :message-id:reply-to:content-type;
+        bh=/g+NFQqCEG7FFA/rdohh+FAnepBPi9Q0noy9s+RDoO4=;
+        b=ieX+XEp5IJ+/vWZzbYrwodfzPCcdsesTG+iJF4Nterv4HSTDz3jvQcovboeDRBaeF5
+         GOUZy2v72q3TH7b7DjtgxZQepBhxRMNh9tczB3QOqF5XuW8cXtSYDjfu0qtuuXNsejin
+         gLC8Tj6scCIwZJKv66AqPkZRZOtsQbWC9wlcgwhuPuEIiiQ+SnuHoCsC9M7GgRNiymbu
+         /4TdbJl6qefzPjemmlvYcpHBgXrf82p4ix7zeeZPyIA9qB54qPDstc6hDrOtFQGVIug6
+         /xnxhmvOcPQQaWLS6IOqZ0h8hi7PqspUgiMUcl8yfbuae4tZkfN5KzoxJiF+3Vp7e2D2
+         /vgA==
+X-Forwarded-Encrypted: i=1;
+ AL+hErHQjhoyDa3R2DGyLS1hqGkDjEo98TXIZvvOKb6QWyhMRS5eDPIloQImATLJNiw2L/rCMGyBnm18wQ==@vger.kernel.org
+X-Gm-Message-State: AB4q+uFhFoVyyVSSIbcUCFPQV6j+bPMgUS7qdUN86Rym24D+nDJ0cn/h
+	8H+iRjEleBbHk7hrfIbefH/SqASYIeR9M+uWuTCsG7fhqGKfLYw3WBhM
+X-Gm-Gg: AZFdTZcijt6xD3q4KerCOH+ENt93qkt+0EprLUvzEktwDRxjOS8sesTkLPIxZzgcoRY
+	9eTvXsms64/EkKiNJ7gfuOq0UphwsZVbWc57Vv3hDhe9dGzo1kxtdxbUiuPM/ED3c9K8X4wNywS
+	unZCSkb3fa12xKjKDm15BH1W4x6IRWXzhPXKJjQa0D9oLkOroE8tI9/erl8ho+1tzRPH8due/vR
+	K9saN45wDSaqH8bqnRyzMwr90W+fRUtvnlQ5Pw5vkeeuuG2MDc9BvA/Dbsh9lALp2PVXnSB4zFi
+	ck0rBi67yJiXcWuhURW57LEutyYcS46d7aUBLX2n56lCNDNpD/1Z5NBmKtHJ0ZTiiJM8KsXJIWH
+	cduz+h1bL8xB1MaI92xL7v8X4w2XNL1YHn+PJ7XrKn+EWuK9ifvxGwOGix1AMtnaNjsPKALWorj
+	6HU0sfRTspuXEIEK4mNVnX8xilZCYv6eKrr/cYSmSoTvTxmKW/Ar58NhK00nQz3ZScF9IxaMO13
+	WlyupE/Wxnqf6XbmNBFBO9Ug49HtnMcROnQX7144wfxjrRbYGxDsPVs72Jq2P9ftH9TrOCwUFa8
+	XBOnrSVc6D4vecWt0W3dqV1hkh1lI6PmK6i3y1kHRvpW9218ZohvQnC4Ioj9wLqLYPvj2c35Bj2
+	E
+X-Received: by 2002:a05:6000:4716:b0:4ab:7c3:105 with SMTP id
+ ffacd0b85a97d-4d1e974e017mr5597426f8f.22.1796406449864;
+        Fri, 04 Dec 2026 09:47:29 -0800 (PST)
+Received: from andreayoga.wind3.hub ([31.189.39.21])
+        by smtp.gmail.com with ESMTPSA id
+ ffacd0b85a97d-4d17302b07dsm6407051f8f.30.2026.12.04.09.47.29
+        (version=TLS1_3 cipher=TLS_AES_256_GCM_SHA384 bits=256/256);
+        Fri, 04 Dec 2026 09:47:29 -0800 (PST)
+From: Andrea Parri <parri.andrea@gmail.com>
+To: Jens Axboe <axboe@kernel.dk>
+Cc: Pavel Begunkov <asml.silence@gmail.com>,
+	Caleb Sander Mateos <csander@purestorage.com>,
+	io-uring@vger.kernel.org
+Subject: [PATCH] io_uring: close poll activation race when enabling rings
+Date: Fri,  4 Dec 2026 18:47:09 +0100
+Message-ID: <20261204174710.131485-1-parri.andrea@gmail.com>
+X-Mailer: git-send-email 2.53.0
+X-Mailing-List: io-uring@vger.kernel.org
+List-Id: <io-uring.vger.kernel.org>
+List-Post: <mailto:io-uring@vger.kernel.org>
+List-Help: <mailto:io-uring+help@vger.kernel.org>
+List-Subscribe: <mailto:io-uring+subscribe@vger.kernel.org>
+List-Unsubscribe: <mailto:io-uring+unsubscribe@vger.kernel.org>
+List-Owner: <mailto:io-uring+owner@vger.kernel.org>
+Precedence: list
+MIME-Version: 1.0
+
+An epoll waiter can hang with completions pending when polling a
+disabled SINGLE_ISSUER ring races with IORING_REGISTER_ENABLE_RINGS:
+
+        CPU0                            CPU1
+        ----                            ----
+        io_activate_pollwq()
+          submitter_task == NULL
+                                        submitter_task = current
+                                        wq_has_sleeper() == false
+        poll_wait()
+
+Neither side retries the activation.  The activation flag remains
+clear, so completion and deferred task work paths skip poll_wq wakeups.
+
+Cure this by registering the poll waiter before trying to activate
+poll_wq.  The full barrier in poll_wait() pairs with the barrier in
+wq_has_sleeper(), which ensures that either the poller observes
+submitter_task or the ring enable path observes the waiter.
+
+Tested in a 2-vCPU x86-64 KVM guest with a reproducer that races
+EPOLL_CTL_ADD on a disabled ring against IORING_REGISTER_ENABLE_RINGS.
+v7.4-rc5 missed the wakeup in each of three runs, at iterations 177,
+505 and 26826.  With this patch, three runs of 100000 iterations passed.
+
+The bug was found with the help of an LLM, which was also used to write
+the fix, the changelog and the tests.
+
+Fixes: bca39f390585 ("io_uring: add lazy poll_wq activation")
+Cc: stable@vger.kernel.org
+Signed-off-by: Andrea Parri <parri.andrea@gmail.com>
+---
+io_register_enable_rings() stores ->submitter_task and
+io_activate_pollwq() loads it without a common lock.  Commit
+bcd4c95737d1 ("io_uring/msg_ring: drop unnecessary submitter_task
+checks") made the store plain because the msg_ring readers check
+IORING_SETUP_R_DISABLED first; io_activate_pollwq() does not.  The
+barriers in poll_wait() and wq_has_sleeper() provide the ordering, but
+the accesses themselves stay plain, as they were before this patch, to
+keep the fix and its stable backport small.  I can send a follow-up that
+marks them with WRITE_ONCE() and READ_ONCE() if you want it.
+
+Reproducer below, for x86-64 (it spins on the pause instruction).  It
+needs liburing, virtme-ng and QEMU with KVM.  Build the kernel with:
+
+  vng --kconfig --skip-modules \
+      --configitem CONFIG_IO_URING=y \
+      --configitem CONFIG_EPOLL=y
+  make -j$(nproc) LOCALVERSION=-poll-fixed bzImage
+
+Save the program below as /tmp/poll-activation.c, then build and run it
+in a guest:
+
+  cc -O2 -Wall -Wextra -Werror -pthread /tmp/poll-activation.c \
+      -luring -o /tmp/poll-activation
+  vng --skip-modules --run ./arch/x86/boot/bzImage \
+      --cpus 2 --memory 2G --rodir=/tmp --append panic=-1 \
+      --exec 'uname -r; /tmp/poll-activation 100000'
+
+Each iteration, a poller thread on CPU 1 adds the disabled ring to an
+epoll set while the main thread on CPU 0 enables the ring after a delay
+that varies with the iteration.  The main thread then submits a NOP.
+Once the NOP is submitted, the poller waits up to 250 ms in epoll_wait()
+and the main thread checks that it reported EPOLLIN.  Without this patch
+the program printed:
+
+  PASS: watch before enable and deferred work after enable
+  FAIL: missed EPOLLIN at iteration 177 with a CQE pending
+
+With it:
+
+  7.4.0-rc5-poll-fixed
+  PASS: watch before enable and deferred work after enable
+  PASS: 100000 concurrent epoll add / ring enable iterations
+
+/* SPDX-License-Identifier: GPL-2.0-only */
+#define _GNU_SOURCE
+#include <errno.h>
+#include <liburing.h>
+#include <pthread.h>
+#include <sched.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/epoll.h>
+#include <sys/eventfd.h>
+#include <poll.h>
+#include <unistd.h>
+
+static pthread_barrier_t barrier;
+static struct io_uring ring;
+static int epfd;
+static int ready;
+static int stop;
+static struct epoll_event in = { .events = EPOLLIN };
+
+static void check(const char *op, int ret)
+{
+	if (ret < 0) {
+		fprintf(stderr, "%s: %s\n", op, strerror(-ret));
+		exit(2);
+	}
+}
+
+static void expect(const char *op, int actual, int expected)
+{
+	if (actual != expected) {
+		fprintf(stderr, "%s: got %d, expected %d\n", op, actual, expected);
+		exit(2);
+	}
+}
+
+static void pin_cpu(int cpu)
+{
+	cpu_set_t set;
+
+	CPU_ZERO(&set);
+	CPU_SET(cpu, &set);
+	check("pthread_setaffinity_np",
+	      -pthread_setaffinity_np(pthread_self(), sizeof(set), &set));
+}
+
+static void add_watch(void)
+{
+	if (epoll_ctl(epfd, EPOLL_CTL_ADD, ring.ring_fd, &in))
+		check("EPOLL_CTL_ADD", -errno);
+}
+
+static int wait_for_ready(int timeout)
+{
+	struct epoll_event event;
+	int ret = epoll_wait(epfd, &event, 1, timeout);
+
+	if (ret < 0)
+		check("epoll_wait", -errno);
+	if (ret)
+		expect("epoll readiness", event.events, EPOLLIN);
+	return ret;
+}
+
+static void *poller(void *arg)
+{
+	(void)arg;
+	pin_cpu(1);
+	for (;;) {
+		pthread_barrier_wait(&barrier);
+		if (stop)
+			return NULL;
+		add_watch();
+		pthread_barrier_wait(&barrier);
+		/* Start the timeout only once the CQE exists. */
+		pthread_barrier_wait(&barrier);
+		ready = wait_for_ready(250);
+		pthread_barrier_wait(&barrier);
+	}
+}
+
+static void setup(void)
+{
+	check("io_uring_queue_init", io_uring_queue_init(8, &ring,
+	      IORING_SETUP_R_DISABLED | IORING_SETUP_SINGLE_ISSUER |
+	      IORING_SETUP_DEFER_TASKRUN));
+	epfd = epoll_create1(EPOLL_CLOEXEC);
+	if (epfd < 0)
+		check("epoll_create1", -errno);
+}
+
+static void teardown(void)
+{
+	close(epfd);
+	io_uring_queue_exit(&ring);
+}
+
+static void submit_nop(void)
+{
+	struct io_uring_sqe *sqe = io_uring_get_sqe(&ring);
+
+	if (!sqe)
+		exit(2);
+	io_uring_prep_nop(sqe);
+	expect("io_uring_submit", io_uring_submit(&ring), 1);
+}
+
+static void reap(int expected)
+{
+	struct io_uring_cqe *cqe;
+
+	check("io_uring_peek_cqe", io_uring_peek_cqe(&ring, &cqe));
+	expect("CQE result", cqe->res, expected);
+	io_uring_cqe_seen(&ring, cqe);
+}
+
+static void smoke_tests(void)
+{
+	int fd = eventfd(0, EFD_CLOEXEC);
+	struct io_uring_sqe *sqe;
+
+	if (fd < 0)
+		check("eventfd", -errno);
+
+	setup();
+	add_watch();
+	check("io_uring_enable_rings", io_uring_enable_rings(&ring));
+	submit_nop();
+	expect("watch before enable", wait_for_ready(500), 1);
+	reap(0);
+	teardown();
+
+	setup();
+	check("io_uring_enable_rings", io_uring_enable_rings(&ring));
+	add_watch();
+	sqe = io_uring_get_sqe(&ring);
+	if (!sqe)
+		exit(2);
+	io_uring_prep_poll_add(sqe, fd, POLLIN);
+	expect("submit poll request", io_uring_submit(&ring), 1);
+	if (eventfd_write(fd, 1))
+		check("eventfd_write", -errno);
+	expect("deferred work readiness", wait_for_ready(500), 1);
+	check("io_uring_get_events", io_uring_get_events(&ring));
+	reap(POLLIN);
+	teardown();
+	close(fd);
+	puts("PASS: watch before enable and deferred work after enable");
+}
+
+int main(int argc, char **argv)
+{
+	int iterations = argc > 1 ? atoi(argv[1]) : 20000;
+	pthread_t thread;
+	int i;
+
+	setlinebuf(stdout);
+	smoke_tests();
+	pin_cpu(0);
+	check("pthread_barrier_init",
+	      -pthread_barrier_init(&barrier, NULL, 2));
+	check("pthread_create", -pthread_create(&thread, NULL, poller, NULL));
+
+	for (i = 0; i < iterations; i++) {
+		setup();
+		pthread_barrier_wait(&barrier);
+		for (int delay = 0; delay < i % 256; delay++)
+			__asm__ volatile ("pause" ::: "memory");
+		check("io_uring_enable_rings", io_uring_enable_rings(&ring));
+		pthread_barrier_wait(&barrier);
+		submit_nop();
+		pthread_barrier_wait(&barrier);
+		pthread_barrier_wait(&barrier);
+		if (!ready) {
+			if (epoll_ctl(epfd, EPOLL_CTL_MOD, ring.ring_fd, &in))
+				check("EPOLL_CTL_MOD", -errno);
+			expect("readiness after EPOLL_CTL_MOD", wait_for_ready(0), 1);
+			reap(0);
+			printf("FAIL: missed EPOLLIN at iteration %d with a CQE pending\n",
+			       i + 1);
+			break;
+		}
+		reap(0);
+		teardown();
+	}
+
+	stop = 1;
+	pthread_barrier_wait(&barrier);
+	check("pthread_join", -pthread_join(thread, NULL));
+	if (i != iterations) {
+		teardown();
+		return 1;
+	}
+
+	printf("PASS: %d concurrent epoll add / ring enable iterations\n", i);
+	return 0;
+}
+
+ io_uring/io_uring.c | 9 +++++----
+ 1 file changed, 5 insertions(+), 4 deletions(-)
+
+diff --git a/io_uring/io_uring.c b/io_uring/io_uring.c
+index d8491f86e4808..a3caadbeb384b 100644
+--- a/io_uring/io_uring.c
++++ b/io_uring/io_uring.c
+@@ -2423,13 +2423,14 @@ static __poll_t io_uring_poll(struct file *file, poll_table *wait)
+ 	struct io_ring_ctx *ctx = file->private_data;
+ 	__poll_t mask = 0;
+ 
+-	if (unlikely(!(data_race(ctx->int_flags) & IO_RING_F_POLL_ACTIVATED)))
+-		io_activate_pollwq(ctx);
+ 	/*
+-	 * provides mb() which pairs with barrier from wq_has_sleeper
+-	 * call in io_commit_cqring
++	 * The poll_wait() barrier pairs with wq_has_sleeper() on the CQ
++	 * wakeup and ring enable paths.
+ 	 */
+ 	poll_wait(file, &ctx->poll_wq, wait);
++	/* A stale flag only causes a redundant activation attempt. */
++	if (unlikely(!(data_race(ctx->int_flags) & IO_RING_F_POLL_ACTIVATED)))
++		io_activate_pollwq(ctx);
+ 
+ 	rcu_read_lock();
+ 
