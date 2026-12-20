@@ -1,0 +1,258 @@
+From patchwork Sun Dec 13 08:57:21 2026
+Content-Type: text/plain; charset="utf-8"
+MIME-Version: 1.0
+Content-Transfer-Encoding: 7bit
+X-Patchwork-Submitter: Torra Sowmya <sowmyatorra@gmail.com>
+X-Patchwork-Id: 15085394
+Authentication-Results: smtp.subspace.kernel.org;
+ arc=none smtp.remote-ip=74.125.82.49
+ARC-Seal: i=1; d=subspace.kernel.org; s=arc20261015; a=rsa-sha256; cv=none;
+	t=1797152309;
+	b=Pud8Z2Jf3od4j42/o9R0FDHS3I+KxQLr0zzGACCm8Gg/mXChT/1SeGm51+HKE8FCLABp
+	 d8/hAzwXiA5keCJazBtSgH06At6JI9+pAlZxoBp329UaEcHCklOh5JMYpvUrQ6UAnbP2t
+	 4tY+FJfyy7TdOa8g9yBfFJYM4z5yYHIsNauJo5ESFF37u1KIVCkTrRfA4ZdyS/E4vkUcv
+	 MU7KSnYybjnRviC1WfHkx0wRElS+6C/by0L2gJWh6UZ3tTyxjftE+4opoGyyliXtYnbeX
+	 piJ1FT/e5UiIZfylIR44iF4c/maBwdKl0MvFqyP0Q5ZYfmGNDcE4vX6oAS8tuXGgruA==
+ARC-Message-Signature: i=1; d=subspace.kernel.org; s=arc20261015;
+	a=rsa-sha256; c=relaxed/relaxed; t=1797152309;
+	h=DMARC-Filter:Received:DKIM-Signature:X-Google-DKIM-Signature:
+	 X-Forwarded-Encrypted:X-Gm-Message-State:X-Gm-Gg:X-Received:Received:
+	 From:To:Cc:Subject:Date:Message-ID:X-Mailer:In-Reply-To:References:
+	 MIME-Version:Content-Transfer-Encoding;
+	bh=p959MhNz5nJ5MZI2+IlffvmNbF56b/tUPj/C/uQFxUk=;
+	b=GpFnUlzpJ00Pr1Val/Kx8CMiT/8Yw+MqjYf3T8sAtbZVNAZuss6gdEeDLsltzEfsa60e
+	 o8loivRQxMikTk5e3iXDWgjfn/FtKlxDUw8HZl6z7gWuIDABLUPKaSBPh89W07rt8g5ok
+	 2y0+BN3slg3R1vruSHsN33Og33g/6aN7ShDG061m7FnvxhTiqjtuCEgamjvMgjDPkVQUg
+	 1VitF6W9fkoUU9p10xjKbus8CTLy1eXZ1NuuJHp3auiH1mUCfMSkIEz5fi7qWWHJaQhb6
+	 hVOIY+FrSNgXxbD/pbrz3vvK36AaLNBGtVEKEmoi1V3KYUlIKU/nDrGZ7hV+ZYht1Qw==
+ARC-Authentication-Results: i=1; smtp.subspace.kernel.org;
+	dmarc=pass header.from=gmail.com;
+	spf=pass smtp.mailfrom=gmail.com;
+	dkim=pass header.d=gmail.com header.i=@gmail.com header.a=rsa-sha256
+ header.s=20260707 header.b=mcQLhdPt;
+	arc=none smtp.remote-ip=74.125.82.49
+Received: from mail-dl1-f49.google.com (mail-dl1-f49.google.com
+ [74.125.82.49])
+	(using TLSv1.3 with cipher TLS_AES_128_GCM_SHA256 (128/128 bits)
+	 key-exchange X25519 server-signature ECDSA (prime256v1) server-digest
+ SHA256)
+	(No client certificate requested)
+	by smtp.subspace.kernel.org (Postfix) with ESMTPS id AB8DC606A31D
+	for <linux-usb@vger.kernel.org>; Sun, 13 Dec 2026 08:58:28 +0000 (UTC)
+DMARC-Filter: OpenDMARC Filter v1.4.2 smtp.subspace.kernel.org AB8DC606A31D
+Authentication-Results: smtp.subspace.kernel.org;
+ dmarc=pass (p=none dis=none) header.from=gmail.com
+Authentication-Results: smtp.subspace.kernel.org;
+ spf=pass smtp.mailfrom=gmail.com
+Authentication-Results: smtp.subspace.kernel.org;
+	dkim=pass (2048-bit key) header.d=gmail.com header.i=@gmail.com
+ header.a=rsa-sha256 header.s=20260707 header.b=mcQLhdPt
+Received: by mail-dl1-f49.google.com with SMTP id
+ a92af1059eb24-1a2761c69fbso4032745c88.0
+        for <linux-usb@vger.kernel.org>; Sun, 13 Dec 2026 00:58:28 -0800 (PST)
+DKIM-Signature: v=1; a=rsa-sha256; c=relaxed/relaxed;
+        d=gmail.com; s=20260707; t=1797152308; x=1797757108;
+ darn=vger.kernel.org;
+        h=content-transfer-encoding:mime-version:references:in-reply-to
+         :message-id:date:subject:cc:to:from:from:to:cc:subject:date
+         :message-id:reply-to:content-type;
+        bh=p959MhNz5nJ5MZI2+IlffvmNbF56b/tUPj/C/uQFxUk=;
+        b=mcQLhdPtKY3jzmSejPrNk3Wgp+NAsKyCiU63syaaVHpBsHbq1IjBuKdreqA5zLCBFe
+         2vH/9wJ4o8u4uNh4neikSQ6Li20WYJQMOMNqZcCxFJRSlTK6h0TrS0rkJnmiO+PaL+VO
+         HKqMIJk9mxtHhBcnPjmNRaa40aVIpZWT2dWGip+4TH2Ov6IsmP6xXJy1fTpzqBSZzSps
+         UaN0nraFSSAQDm6PVO5dN0ht1uceGyJ5B6mgyXCGMzLaFucysnSwKaBzRNf9EohOfz1B
+         Dykcm0zmbdakrWa/OUrJ9kDKLWWEizxZjn7w1bJHfZ0gCF9BZOZi1jhnFrqdTkDLVpiC
+         JLyw==
+X-Google-DKIM-Signature: v=1; a=rsa-sha256; c=relaxed/relaxed;
+        d=1e100.net; s=20260707; t=1797152308; x=1797757108;
+        h=content-transfer-encoding:mime-version:references:in-reply-to
+         :message-id:date:subject:cc:to:from:x-gm-gg:x-gm-message-state:from
+         :to:cc:subject:date:message-id:reply-to:content-type;
+        bh=p959MhNz5nJ5MZI2+IlffvmNbF56b/tUPj/C/uQFxUk=;
+        b=gnp88ks2YYHBLjaf2hgfibY8OQ93EZxgOVtHahM37Q+RTtHXLysmLiv12wqxnoWXeK
+         oWTu+uQyGZhkHPX4MIpfVgzv+qqg1FwBNAhUPinygms2g6Vck9gopUJg4n6NAkQgEdHJ
+         6LQLmBkoW6GR1ux/SKLzO0iBWANWbC2cYbzRslWXtpLQeGMokMbKgIjSYAPLRbDfDjh8
+         EronPTyGz5lSckIB4hi+5O7g4VuDFmj0KhZIw6bJ60F8Ntu8CxXPHpMCikzfv4FehSgS
+         3VmzxarsYVsjzJQQZz+Ll/sJyFwKyRTB2o2cQnPLm5g0H7lLQ0/g+WBlqqZzGLeYKOPr
+         Uxig==
+X-Forwarded-Encrypted: i=1;
+ AL+hErHcFnwyIQgzn80hbTM/m81ANblmO3kOam5jJMhreleRU2VGTVW4hL/6v6HNIwkFmZ6UqoNnFEhsjTs=@vger.kernel.org
+X-Gm-Message-State: APuU4Z8PDT784ymInE/SBa/yexjV4Dxmk13QKn3Mf3XMkzZ1IAwz1uIp
+	gKNiYaybeWWRCwreSXTfB5xuTjJkwxAlcxJN8+o+6O6bZInSTvDX23LeddvuNTtf
+X-Gm-Gg: AZFdTZc9YrxTWWVAx2151lAsDoiG/7T3MOEOf+AaZHaRiJ/w1qgHzi9m3OF8IEJdloe
+	wG0sRvc1wU6ZFHwipNfu4ClHF2UKtBKMhecoHMKhsMeSnAWVXsNy1TRpPPxW0CgbKIMb+o/+0r0
+	M22FbadXuPfsBjdUZIiZtKVVbRpzRYkiBuN/KAx3gyOCD8Yf0e/2E4B7dj2DhrVk+U+xxwhdVOa
+	uhgrxtqDppVylL8m+8Yv1E6oCSBiYSmxI3/1M2JskTvAwnNZeqJDMPYdKWjl0jb0Fz9jIfgYKP9
+	iAQZY01UpErcxP7JA++vsXcZbSxr2SvQZZh1ZiWJNFw+9QY5ETiY1SJrp6HZDAZrpYdg5OnBkTn
+	XCnC/tK1q8DzRk7Hcq4IEHuZJ+CdXXzIOqk5CAorXpV8TGJFlWJmlS/x2HbmeVIBfrtaqWoh8dv
+	a5vRQlffDLq++6aaNApxfpXSZA7wpqT9fGHFlGreoyDm2zmXFudfL4Uv6CO7nStpLJfH9AgnVhF
+	A6mp1bQ+BfqrMpbaUJMe9YfMSSADHqb5+xidxUHA9dWnBHumcJDQEUmCe0yP8fPdocxDtI58mT9
+	xq94rcYv28GVH5ekT7sVyvCCUSBGzsXm0E4qbioRMFy/iFK0pvLSek4c6jd8zppZg/Ibv4n97w7
+	1QA0PnmZjKHHjygYCxulpWoHblMOtUgzleNoi9eY1+Qs6+9uo
+X-Received: by 2002:a05:701a:cc88:20b0:1b6:15cc:b7d5 with SMTP id
+ a92af1059eb24-1b621b87599mr2990894c88.10.1797152307674;
+        Sun, 13 Dec 2026 00:58:27 -0800 (PST)
+Received: from localhost.localdomain ([2406:b400:d4:4a7a:d067:9627:5145:df6c])
+        by smtp.gmail.com with ESMTPSA id
+ a92af1059eb24-1b62f33632fsm4101557c88.4.2026.12.13.00.58.24
+        (version=TLS1_3 cipher=TLS_AES_256_GCM_SHA384 bits=256/256);
+        Sun, 13 Dec 2026 00:58:27 -0800 (PST)
+From: Torra Sowmya <sowmyatorra@gmail.com>
+To: mathias.nyman@intel.com,
+	gregkh@linuxfoundation.org
+Cc: baolu.lu@linux.intel.com,
+	linux-usb@vger.kernel.org
+Subject: [PATCH v2] usb: xhci: Guard DbC trace events with
+ CONFIG_USB_XHCI_DBGCAP
+Date: Sun, 13 Dec 2026 14:27:21 +0530
+Message-ID: <20261213085721.5520-1-sowmyatorra@gmail.com>
+X-Mailer: git-send-email 2.47.3
+In-Reply-To: <20261211155946.35795-1-sowmyatorra@gmail.com>
+References: <20261211155946.35795-1-sowmyatorra@gmail.com>
+X-Mailing-List: linux-usb@vger.kernel.org
+List-Id: <linux-usb.vger.kernel.org>
+List-Post: <mailto:linux-usb@vger.kernel.org>
+List-Help: <mailto:linux-usb+help@vger.kernel.org>
+List-Subscribe: <mailto:linux-usb+subscribe@vger.kernel.org>
+List-Unsubscribe: <mailto:linux-usb+unsubscribe@vger.kernel.org>
+List-Owner: <mailto:linux-usb+owner@vger.kernel.org>
+Precedence: list
+MIME-Version: 1.0
+
+Commit dfba2174dc42 ("usb: xhci: Add DbC support in xHCI driver")
+added seven DbC trace events without configuration guards, although
+their callers are built only when CONFIG_USB_XHCI_DBGCAP is enabled.
+With DbC disabled, these events generate unused code and data.
+
+Move the DbC request event class and its four events alongside the
+other three DbC events so all seven share a single
+CONFIG_USB_XHCI_DBGCAP guard.
+
+With the tested x86-64 configuration and DbC disabled, size reports
+a reduction of 4663 bytes in xhci-trace.o: 2047 bytes in text and
+2616 bytes in data.
+
+Fixes: dfba2174dc42 ("usb: xhci: Add DbC support in xHCI driver")
+Signed-off-by: Torra Sowmya <sowmyatorra@gmail.com>
+---
+Changes in v2:
+- Add a comment identifying the closing configuration guard.
+ 
+ drivers/usb/host/xhci-trace.h | 90 ++++++++++++++++++-----------------
+ 1 file changed, 47 insertions(+), 43 deletions(-)
+
+diff --git a/drivers/usb/host/xhci-trace.h b/drivers/usb/host/xhci-trace.h
+index 724cba2dbb78..c9516307ed68 100644
+--- a/drivers/usb/host/xhci-trace.h
++++ b/drivers/usb/host/xhci-trace.h
+@@ -144,6 +144,7 @@ DEFINE_EVENT(xhci_log_trb, xhci_queue_trb,
+ 
+ );
+ 
++#ifdef CONFIG_USB_XHCI_DBGCAP
+ DEFINE_EVENT(xhci_log_trb, xhci_dbc_handle_event,
+ 	TP_PROTO(struct xhci_ring *ring, struct xhci_generic_trb *trb, dma_addr_t dma),
+ 	TP_ARGS(ring, trb, dma)
+@@ -159,6 +160,52 @@ DEFINE_EVENT(xhci_log_trb, xhci_dbc_gadget_ep_queue,
+ 	TP_ARGS(ring, trb, dma)
+ );
+ 
++DECLARE_EVENT_CLASS(xhci_dbc_log_request,
++	TP_PROTO(struct dbc_request *req),
++	TP_ARGS(req),
++	TP_STRUCT__entry(
++		__field(struct dbc_request *, req)
++		__field(bool, dir)
++		__field(unsigned int, actual)
++		__field(unsigned int, length)
++		__field(int, status)
++	),
++	TP_fast_assign(
++		__entry->req = req;
++		__entry->dir = req->direction;
++		__entry->actual = req->actual;
++		__entry->length = req->length;
++		__entry->status = req->status;
++	),
++	TP_printk("%s: req %p length %u/%u ==> %d",
++		__entry->dir ? "bulk-in" : "bulk-out",
++		__entry->req, __entry->actual,
++		__entry->length, __entry->status
++	)
++);
++
++DEFINE_EVENT(xhci_dbc_log_request, xhci_dbc_alloc_request,
++	TP_PROTO(struct dbc_request *req),
++	TP_ARGS(req)
++);
++
++DEFINE_EVENT(xhci_dbc_log_request, xhci_dbc_free_request,
++	TP_PROTO(struct dbc_request *req),
++	TP_ARGS(req)
++);
++
++DEFINE_EVENT(xhci_dbc_log_request, xhci_dbc_queue_request,
++	TP_PROTO(struct dbc_request *req),
++	TP_ARGS(req)
++);
++
++DEFINE_EVENT(xhci_dbc_log_request, xhci_dbc_giveback_request,
++	TP_PROTO(struct dbc_request *req),
++	TP_ARGS(req)
++);
++
++#endif /* CONFIG_USB_XHCI_DBGCAP */
++
+ DECLARE_EVENT_CLASS(xhci_log_free_virt_dev,
+ 	TP_PROTO(struct xhci_virt_device *vdev),
+ 	TP_ARGS(vdev),
+@@ -596,49 +643,6 @@ DEFINE_EVENT(xhci_log_doorbell, xhci_ring_host_doorbell,
+ 	     TP_ARGS(slot, doorbell)
+ );
+ 
+-DECLARE_EVENT_CLASS(xhci_dbc_log_request,
+-	TP_PROTO(struct dbc_request *req),
+-	TP_ARGS(req),
+-	TP_STRUCT__entry(
+-		__field(struct dbc_request *, req)
+-		__field(bool, dir)
+-		__field(unsigned int, actual)
+-		__field(unsigned int, length)
+-		__field(int, status)
+-	),
+-	TP_fast_assign(
+-		__entry->req = req;
+-		__entry->dir = req->direction;
+-		__entry->actual = req->actual;
+-		__entry->length = req->length;
+-		__entry->status = req->status;
+-	),
+-	TP_printk("%s: req %p length %u/%u ==> %d",
+-		__entry->dir ? "bulk-in" : "bulk-out",
+-		__entry->req, __entry->actual,
+-		__entry->length, __entry->status
+-	)
+-);
+-
+-DEFINE_EVENT(xhci_dbc_log_request, xhci_dbc_alloc_request,
+-	TP_PROTO(struct dbc_request *req),
+-	TP_ARGS(req)
+-);
+-
+-DEFINE_EVENT(xhci_dbc_log_request, xhci_dbc_free_request,
+-	TP_PROTO(struct dbc_request *req),
+-	TP_ARGS(req)
+-);
+-
+-DEFINE_EVENT(xhci_dbc_log_request, xhci_dbc_queue_request,
+-	TP_PROTO(struct dbc_request *req),
+-	TP_ARGS(req)
+-);
+-
+-DEFINE_EVENT(xhci_dbc_log_request, xhci_dbc_giveback_request,
+-	TP_PROTO(struct dbc_request *req),
+-	TP_ARGS(req)
+-);
+ #endif /* __XHCI_TRACE_H */
+ 
+ /* this part must be outside header guard */

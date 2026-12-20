@@ -1,0 +1,179 @@
+From patchwork Fri Dec 18 16:58:03 2026
+Content-Type: text/plain; charset="utf-8"
+MIME-Version: 1.0
+Content-Transfer-Encoding: 7bit
+X-Patchwork-Submitter: Jens Axboe <axboe@kernel.dk>
+X-Patchwork-Id: 15108696
+Authentication-Results: smtp.subspace.kernel.org;
+ arc=none smtp.remote-ip=209.85.161.51
+ARC-Seal: i=1; d=subspace.kernel.org; s=arc20261015; a=rsa-sha256; cv=none;
+	t=1797613092;
+	b=ENNcwM/WMa2ijGhtiLuOZ8U2myP2uzqJrhsEg34CIvJZoHoF0nCtoPGoIO/ufBWKF4H4
+	 zbzc8U11D2QZJ6if6HK7K0sXKLpbygxA2tGbVBrSZEhZG779llwDNg+xc2/LYJcFsjZxz
+	 EazI0XXgBf0FsxNdclzaqm0BkkVz446AStRR9NKrL8P5HkscIvD7nqGfrnV9cM/tJahc3
+	 y1MU6GVsO/ZxWhrfxvBJerMn9NVq4AMAA1yoBanb3oVCvDt1Oj7RQ7PSBwjBIKIDnGPLP
+	 mMCS0O/XZqt8HFpd+4qQRMhCeNjCymps0tR3r5vrlIOrtfMo5AM2/IvYEYoFENmRILw==
+ARC-Message-Signature: i=1; d=subspace.kernel.org; s=arc20261015;
+	a=rsa-sha256; c=relaxed/relaxed; t=1797613092;
+	h=DMARC-Filter:Received:DKIM-Signature:X-Google-DKIM-Signature:
+	 X-Gm-Message-State:X-Gm-Gg:X-Received:Received:From:To:Cc:Subject:
+	 Date:Message-ID:X-Mailer:In-Reply-To:References:MIME-Version:
+	 Content-Transfer-Encoding;
+	bh=+plIulRKrZZ78jSXPG1Vpj5ChcWhwTRKSg/dhGcZOig=;
+	b=1Lxt6MwSfQzh8LctlNSz5JRDYMYhbqnpe50qgmYPFaSBOhWh8XsoDEO55FXSQmjeGTJ+
+	 lYUjm/i9mON3tv/AikYkzQv53EHd4vvboTDQumCFsUHq/LFaYHsaQciif7AiAK9XXchCd
+	 UsTZ5UVzwXecd2aY4/yv8wTPYJNWMMc3Qe5hlfPM1nJwWwmJo09Ut+HRQ2INy1sIFKMqP
+	 oy6B8ObQVzZVFZaM1mxKlJ0LWeXfdxFumaSdeSZVt+ZTS2IfBxLb4XEws9s1bmgjry8K6
+	 ClsUSlsrILn68BurV/O6ESp6dHDDBKH55dEhhTcI6dRE34yM754qjo7vz7FSPlEKwFQ==
+ARC-Authentication-Results: i=1; smtp.subspace.kernel.org;
+	dmarc=pass header.from=kernel.dk;
+	spf=pass smtp.mailfrom=kernel.dk;
+	dkim=pass header.d=kernel.dk header.i=@kernel.dk header.a=rsa-sha256
+ header.s=google header.b=Wo6lavOZ;
+	arc=none smtp.remote-ip=209.85.161.51
+Received: from mail-oo1-f51.google.com (mail-oo1-f51.google.com
+ [209.85.161.51])
+	(using TLSv1.3 with cipher TLS_AES_128_GCM_SHA256 (128/128 bits)
+	 key-exchange X25519 server-signature ECDSA (prime256v1) server-digest
+ SHA256)
+	(No client certificate requested)
+	by smtp.subspace.kernel.org (Postfix) with ESMTPS id 6472D606A33A
+	for <io-uring@vger.kernel.org>; Fri, 18 Dec 2026 16:58:12 +0000 (UTC)
+DMARC-Filter: OpenDMARC Filter v1.4.2 smtp.subspace.kernel.org 6472D606A33A
+Authentication-Results: smtp.subspace.kernel.org;
+ dmarc=pass (p=none dis=none) header.from=kernel.dk
+Authentication-Results: smtp.subspace.kernel.org;
+ spf=pass smtp.mailfrom=kernel.dk
+Authentication-Results: smtp.subspace.kernel.org;
+	dkim=pass (2048-bit key) header.d=kernel.dk header.i=@kernel.dk
+ header.a=rsa-sha256 header.s=google header.b=Wo6lavOZ
+Received: by mail-oo1-f51.google.com with SMTP id
+ 006d021491bc7-71dff013abaso813061eaf.1
+        for <io-uring@vger.kernel.org>; Fri, 18 Dec 2026 08:58:12 -0800 (PST)
+DKIM-Signature: v=1; a=rsa-sha256; c=relaxed/relaxed;
+        d=kernel.dk; s=google; t=1797613091; x=1798217891;
+ darn=vger.kernel.org;
+        h=content-transfer-encoding:mime-version:references:in-reply-to
+         :message-id:date:subject:cc:to:from:from:to:cc:subject:date
+         :message-id:reply-to:content-type;
+        bh=+plIulRKrZZ78jSXPG1Vpj5ChcWhwTRKSg/dhGcZOig=;
+        b=Wo6lavOZ+2byGm6k2BU97UZvs/GzdXcl2xsCc6Ug0eXuWXe21LW/G9sv99oNL1TshN
+         U4DVS7lJMSJl4psZuQjXjPQUDbtOSVRNpD8Q45NAlui6RJ5TFDLzXUhpJS7Ak8rWesKq
+         IQcZPjJ0BYyslY0lxMWVTDoQEypyuJJH794bqjDU6RNGVVvgyLz5iCuDvRzl2Vn48hau
+         S2ikRuMt88TVu7WsAZerUiZTqtAzuacoxyz7PqA5B+YMlWK3oAmp1UqWPacBIrxxIuL8
+         F20bqNFJg5k6Q82Gp8ln19h99EcbEdE827Bi9uoGPRbG7QY7ziCEyNpqibCyekjBC7J3
+         tc4A==
+X-Google-DKIM-Signature: v=1; a=rsa-sha256; c=relaxed/relaxed;
+        d=1e100.net; s=20260707; t=1797613091; x=1798217891;
+        h=content-transfer-encoding:mime-version:references:in-reply-to
+         :message-id:date:subject:cc:to:from:x-gm-gg:x-gm-message-state:from
+         :to:cc:subject:date:message-id:reply-to:content-type;
+        bh=+plIulRKrZZ78jSXPG1Vpj5ChcWhwTRKSg/dhGcZOig=;
+        b=aQP7O3MorTdJyVbV7p0Bck9y6YJw2lXr+C2O9JGst4BP6A+9kgf9EC66802oAtFQAo
+         MYTzEg7XtQfrO4CpZXlJKXMjPckNDKZHtpwALOynil226itNyh/MUDv1FNznE4QsO984
+         6RC9uFPnzcX5JhwfQsQ3+XYnjBjwZAlfmdp0iF7Wv/FX4Tw/LFgvc+s7GTSgpKj+e5Nv
+         ieTgMrS57iUdWNLvORDBTN+JB2eYo/HQZnjwAdQKXn0LNnunjfXEpkKKG5WUukmPjUtC
+         8N4xVa3L3fUKp7X5DJlGYnHDruxaPhUwDnSoiEl0dtPmxiOz1MzdmiE85VBBBSQaFqis
+         cmxg==
+X-Gm-Message-State: AB4q+uE3bmnPtfKlTVl41NUPh+2DDXLGbN+tVRX7SCAfWAiaBmrSqMtI
+	tqMDsPL4NXUxZ6YQ/klGAHwwbwRr1Z/CuRabUEUoU6pJ+ZC9iNxmPhncDDD/2P3yIDfRf5CBmtm
+	9h7ds/6w=
+X-Gm-Gg: AZFdTZfOYEKTswtLMLDWLHOmm6XNic7x+63y1qJargcutZVH1VknKTkU4GXSRtL27LA
+	xRYhfe521QTbepYBdoMAvbieLrkZwLix1RH1jJpAieAot7ERawffozCS9LVBva8kmEcLfA0ofIf
+	tNSSZcnyr4ApNVFuSKNS9gNttOeiZaUheaxJ5Mw+Sj8+T0Vm2KTPh0N6GF3yqdm7MWqJA8D3Lb5
+	zkoVdhbZyXVsQiji/pm5k1waFRlMILViA6/6V/yHvOEbb0POJifip6a5zu2CANsXU+7Hxw8Mkh5
+	63PGqwO18NqNWZZ8lGXF6uYqsngeipsJc2dLVoA8tyahqYkBn98+tlCtutC0L3GG3Amy41HLMP2
+	9aVFAU0y1iP5fA5QP4M3q3ImcGuRM1B174pOHjQcn0XtGW0i1vsAAiBNaBjjeAeBk/42FR2EmMX
+	hJlAO2lI/t34xW8Y2uslvUKeyeLgRqKzTZUX+MOaM4r/4y4ehwxgxrXDqkMt2urcz2qsAlNMi2y
+	d2Z4mrbA3rizYfL8ajet81ZN67prXv+Wrsy8xqqrWkLpSs0ffay/AmJ6sDNPGF3vpzRpAC/0Eg1
+	fPa+VwvG0vrlpWg5Qo7sh5bpaukMZhONu48GhcIlCTpiQ1iijxNxtvhZ0DETfPtdJP3ra6w/vRq
+	FSaYVbmgt4aHrAi+ZqN/g3N7AnRZdJ4Y690idWUXvUG080Rk3d/z3DKfxl0n+InXvES5uqIX0X9
+	WuEWA=
+X-Received: by 2002:a4a:e915:0:b0:71a:eef9:f9ce with SMTP id
+ 006d021491bc7-725cd414aa9mr4360031eaf.8.1797613091374;
+        Fri, 18 Dec 2026 08:58:11 -0800 (PST)
+Received: from r7625 ([96.43.243.2])
+        by smtp.gmail.com with ESMTPSA id
+ 006d021491bc7-71dfa146602sm11042072eaf.1.2026.12.18.08.58.10
+        (version=TLS1_3 cipher=TLS_AES_256_GCM_SHA384 bits=256/256);
+        Fri, 18 Dec 2026 08:58:10 -0800 (PST)
+From: Jens Axboe <axboe@kernel.dk>
+To: stable@vger.kernel.org
+Cc: io-uring@vger.kernel.org,
+	gregkh@linuxfoundation.org
+Subject: [PATCH 7.3.y 3/4] io_uring/waitid: return -EAGAIN for a non-blocking
+ pidfd
+Date: Fri, 18 Dec 2026 16:58:03 +0000
+Message-ID: <20261218165804.1625064-4-axboe@kernel.dk>
+X-Mailer: git-send-email 2.55.0
+In-Reply-To: <20261218165804.1625064-1-axboe@kernel.dk>
+References: <20261218165804.1625064-1-axboe@kernel.dk>
+X-Mailing-List: io-uring@vger.kernel.org
+List-Id: <io-uring.vger.kernel.org>
+List-Post: <mailto:io-uring@vger.kernel.org>
+List-Help: <mailto:io-uring+help@vger.kernel.org>
+List-Subscribe: <mailto:io-uring+subscribe@vger.kernel.org>
+List-Unsubscribe: <mailto:io-uring+unsubscribe@vger.kernel.org>
+List-Owner: <mailto:io-uring+owner@vger.kernel.org>
+Precedence: list
+MIME-Version: 1.0
+
+From: Nickolai Zeldovich <nickolai@csail.mit.edu>
+
+Commit c82621eb2c9a00b514a459951609e04843d467bb upstream.
+
+IORING_OP_WAITID on a pidfd opened with PIDFD_NONBLOCK completes at
+once with res 0 and an all-zero siginfo when the child has not changed
+state, although WNOHANG was not requested. waitid(2) with the same
+arguments fails with -EAGAIN. An application that submits the same
+request it would pass to waitid(2) and treats res 0 as "the child
+changed state" sees si_signo 0 and si_pid 0 instead.
+
+kernel_waitid_prepare() turns an O_NONBLOCK pidfd into WNOHANG in
+wo->wo_flags. kernel_waitid() then maps the resulting 0 return to
+-EAGAIN when the caller did not ask for WNOHANG itself, as added in
+commit ba7d25f3dff6 ("exit: support non-blocking pidfds").
+io_waitid() uses kernel_waitid_prepare() and __do_wait() directly and
+does not do that mapping.
+
+Do the same check in io_waitid() before completing the request. Only
+the inline path needs it: with WNOHANG set, __do_wait() never returns
+-ERESTARTSYS, so such a request is never armed on the wait queue.
+
+Reproduced on x86_64 under QEMU: with a PIDFD_NONBLOCK pidfd of a
+running child and options = WEXITED, waitid(2) fails with -EAGAIN and
+IORING_OP_WAITID completed with res 0 before the change; it completes
+with res -EAGAIN after it.
+
+Fixes: f31ecf671ddc ("io_uring: add IORING_OP_WAITID support")
+Assisted-by: LLM
+Signed-off-by: Nickolai Zeldovich <nickolai@csail.mit.edu>
+Link: https://patch.msgid.link/20261018025824.799245-1-nickolai@csail.mit.edu
+Signed-off-by: Jens Axboe <axboe@kernel.dk>
+---
+ io_uring/waitid.c | 4 ++++
+ 1 file changed, 4 insertions(+)
+
+diff --git a/io_uring/waitid.c b/io_uring/waitid.c
+index 172cf770b29b..986fb46639e8 100644
+--- a/io_uring/waitid.c
++++ b/io_uring/waitid.c
+@@ -10,6 +10,7 @@
+ #include <linux/io_uring.h>
+ 
+ #include <uapi/linux/io_uring.h>
++#include <uapi/linux/wait.h>
+ 
+ #include "io_uring.h"
+ #include "cancel.h"
+@@ -368,6 +369,9 @@ int io_waitid(struct io_kiocb *req, unsigned int issue_flags)
+ 
+ 	hlist_del_init(&req->hash_node);
+ 	io_waitid_remove_wq(req);
++	/* a non-blocking pidfd implies WNOHANG, report it as waitid(2) does */
++	if (!ret && !(iw->options & WNOHANG) && (iwa->wo.wo_flags & WNOHANG))
++		ret = -EAGAIN;
+ 	ret = io_waitid_finish(req, ret);
+ 
+ 	io_ring_submit_unlock(ctx, issue_flags);
+
