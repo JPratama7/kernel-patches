@@ -1,0 +1,161 @@
+From patchwork Tue Dec 29 06:11:50 2026
+Content-Type: text/plain; charset="utf-8"
+MIME-Version: 1.0
+Content-Transfer-Encoding: 7bit
+X-Patchwork-Submitter: Yuho Choi <oss.patchbox@gmail.com>
+X-Patchwork-Id: 15132402
+Received: from gabe.freedesktop.org (gabe.freedesktop.org [131.252.210.177])
+	(using TLSv1.3 with cipher TLS_AES_256_GCM_SHA384 (256/256 bits)
+	 key-exchange X25519 server-signature ECDSA (prime256v1) server-digest
+ SHA256)
+	(No client certificate requested)
+	by smtp.subspace.kernel.org (Postfix) with ESMTPS id 57F0F606A330
+	for <dri-devel@archiver.kernel.org>; Tue, 29 Dec 2026 10:22:18 +0000 (UTC)
+Authentication-Results: smtp.subspace.kernel.org;
+	dkim=pass (2048-bit key) header.d=gmail.com header.i=@gmail.com
+ header.a=rsa-sha256 header.s=20260707 header.b=CaxGtg4k
+Received: from gabe.freedesktop.org (localhost [127.0.0.1])
+	by gabe.freedesktop.org (Postfix) with ESMTP id 7FD3C10F4B5;
+	Tue, 29 Dec 2026 10:22:12 +0000 (UTC)
+Received: from mail-oa1-f49.google.com (mail-oa1-f49.google.com
+ [209.85.160.49])
+ by gabe.freedesktop.org (Postfix) with ESMTPS id D9F4210EA74
+ for <dri-devel@lists.freedesktop.org>; Tue, 29 Dec 2026 06:12:36 +0000 (UTC)
+Received: by mail-oa1-f49.google.com with SMTP id
+ 586e51a60fabf-475920b9ca2so1780178fac.1
+ for <dri-devel@lists.freedesktop.org>; Mon, 28 Dec 2026 22:12:36 -0800 (PST)
+DKIM-Signature: v=1; a=rsa-sha256; c=relaxed/relaxed;
+ d=gmail.com; s=20260707; t=1798524756; x=1799129556;
+ darn=lists.freedesktop.org;
+ h=content-transfer-encoding:mime-version:references:in-reply-to
+ :message-id:date:subject:cc:to:from:from:to:cc:subject:date
+ :message-id:reply-to:content-type;
+ bh=L9B6SjLXi9ejWtjwf/Jfz3ih64VuP2YMqmGqGQBq6Yw=;
+ b=CaxGtg4ktmOYPhCd5iCCv3e/6kTfyAfb+TKq92mKdRSAZGU9Erx3rOd/h+/1ibhhcK
+ 4ITb5l4yhULtPhzy2gLBJXn4Zf/0KAbcBW5J/+ddu1F7SQaym8LSthiiynk8c6oJaXid
+ /EihQjbflAUtmCQJbVm1Sj5y4N+/U8ot2CK42odWBXlgSYZNsh6ofhVqRLFa8W5S5MwC
+ VfaBZgtcJUfObtek9e/yovM8SBt7Qaw4xYB17Bz6PREzVCeg921u3mkERmayOrq5tLzO
+ lz9NfGM5IeWr8LKkex7fGqQ43zDbinVRMbQ8PONB1rmbgMrpLSxWC88ohFGRNTQR+rHm
+ 6gGQ==
+X-Google-DKIM-Signature: v=1; a=rsa-sha256; c=relaxed/relaxed;
+ d=1e100.net; s=20260707; t=1798524756; x=1799129556;
+ h=content-transfer-encoding:mime-version:references:in-reply-to
+ :message-id:date:subject:cc:to:from:x-gm-gg:x-gm-message-state:from
+ :to:cc:subject:date:message-id:reply-to:content-type;
+ bh=L9B6SjLXi9ejWtjwf/Jfz3ih64VuP2YMqmGqGQBq6Yw=;
+ b=yAXqRnToZcDkh/Qh8TxRsYdTzIb3uijNzYX0n/iHzEaU+Tog+yQd1l9dKHof+LnHPH
+ VITWJMZhVqxZ850nWYEE4/ACqFrWA7o8tifOZ6pPm2De3l6g+YuPYXloE1/iSznqUFVI
+ wYX3x4wXLBtNbu1X6uz6hV0tsC8ftQKmYcx+Ne+IsscG/qHaYcNgYMjcfmL+8pgvKEkO
+ j0eKlL4Jh1vVzjfWWeRMuminYHECpMC67UAHBhvWP/QvgQA577iQHPWdo4XUuFS5p3Uz
+ WVxNN88hFWZNXJkRejQr8hWdA66S46jooL3ZpXM++lq+JyT8PaSQhXRbY1KMPC5h9z88
+ 43kQ==
+X-Forwarded-Encrypted: i=1;
+ AL+hErHLzCHmSUxVxQ+r8gu0/BhlnpSqRljGlYE8n9aI7zJwjT9lNngyh+PVtpsraP0WacHLnvilTD4zMBE=@lists.freedesktop.org
+X-Gm-Message-State: AB4q+uFIXTur/obkqhC3FKOgkqLh5E4wQuy/LPT2jdtcjPfgilnySP+/
+ 9U9KVjHyiP6P2mtSUakF2wMi1IfzpreuGM18q+r3KaI0Al2N0RVL6EjU
+X-Gm-Gg: AZFdTZfnjnijOJ3GqCGTXrCB0vxnDY6KVxi8CE8MH/tgmFLA5vFVfJfOb+gbMOvX7jh
+ /XPVTugN5yKHmQL/qmX0rlSsZSYu27FqP6sXyzsLg9uhEMTBJqBHzho8hNh5G4sBBCYVzs1ud0T
+ MJbq86o3b3oqwGDQdw+Gj98Y3sN+x3N9Y6eb4D5+9tKhSQcyyQwsCi6EoxqrbtRjYpf61/rUZD/
+ KAcRY9ujDCB2jDz+diVeTaCAneB9xvy4Sv/pM+qu0X/gubvp11U9nqCDiD9Qk9Q+YCLUPZtGLK7
+ DfVqxuZP1YKcRlp8kuzY2LCBeFQFOJbc11mextw4ExDol7j2vLRTcFCbNLOfI4rDaj6yJeY/H1n
+ iAzPEcuO4m7Z1TV2kd1aC7jNhbE4RcJa6pkN5TrlCoTGyeRTdmlKYwlCjDffSafrz+o2qblDsw+
+ eYjTxUjPRYEiP/LGFB6h17LCQ2E4GPNm9LS33fHoro9wYeHMyU8y8prP4YsT5ua/9QlrSHhQ7jH
+ DM1spBRMU7Onmo+g9vqWS4p5JA056QONK8DN9g4LR+zNNXzLp3bgN3+p7u1KrpU6Y/dEeLa5J9k
+ wvRG7aS1zXl58WG7Mrla8iZgMUfpNpT4YS3xZdicY8WpPHsB8YrDvpt7j57qRdUCIHQbwqVLOli
+ VNbVcgN2tPvC/GoSqUJ2xpMuZQIcCiTs2QNGj9579wbKzPJT75YBE+CUlc44swti6C0jkoFNa8C
+ BTesg8dF7ctmGy
+X-Received: by 2002:a05:6808:c12d:b0:576:1161:dece with SMTP id
+ 5614622812f47-5899e4ba0d3mr17433746b6e.42.1798524756048;
+ Mon, 28 Dec 2026 22:12:36 -0800 (PST)
+Received: from tempest-testimage-cc-centos9-stream-server-1191361818
+ (chi-dyn-129-114-108-164.tacc.chameleoncloud.org. [129.114.108.164])
+ by smtp.gmail.com with ESMTPSA id
+ 5614622812f47-58565cad355sm20861218b6e.5.2026.12.28.22.12.34
+ (version=TLS1_3 cipher=TLS_AES_256_GCM_SHA384 bits=256/256);
+ Mon, 28 Dec 2026 22:12:35 -0800 (PST)
+From: Yuho Choi <oss.patchbox@gmail.com>
+To: Alex Deucher <alexander.deucher@amd.com>,
+ =?utf-8?q?Christian_K=C3=B6nig?= <christian.koenig@amd.com>,
+ Harry Wentland <harry.wentland@amd.com>, Leo Li <sunpeng.li@amd.com>,
+ Kenneth Feng <kenneth.feng@amd.com>
+Cc: David Airlie <airlied@gmail.com>, Simona Vetter <simona@ffwll.ch>,
+ Rodrigo Siqueira <siqueira@igalia.com>,
+ Hawking Zhang <Hawking.Zhang@amd.com>, Le Ma <le.ma@amd.com>,
+ Tim Huang <tim.huang@amd.com>, "Jesse.zhang@amd.com" <Jesse.zhang@amd.com>,
+ Lijo Lazar <lijo.lazar@amd.com>, Mangesh Gadre <Mangesh.Gadre@amd.com>,
+ amd-gfx@lists.freedesktop.org, dri-devel@lists.freedesktop.org,
+ linux-kernel@vger.kernel.org, Yuho Choi <oss.patchbox@gmail.com>
+Subject: [PATCH 4/4] drm/amd/display: Remove the s3_debug file when unbinding
+Date: Tue, 29 Dec 2026 06:11:50 +0000
+Message-ID: <20261229061219.3917775-10-oss.patchbox@gmail.com>
+X-Mailer: git-send-email 2.56.1
+In-Reply-To: <20261229061219.3917775-6-oss.patchbox@gmail.com>
+References: <20261229061219.3917775-6-oss.patchbox@gmail.com>
+X-Archived-By: <archiver.kernel.org>
+MIME-Version: 1.0
+X-Mailman-Approved-At: Tue, 29 Dec 2026 10:20:10 +0000
+X-BeenThere: dri-devel@lists.freedesktop.org
+X-Mailman-Version: 2.1.29
+Precedence: list
+List-Id: Direct Rendering Infrastructure - Development
+ <dri-devel.lists.freedesktop.org>
+List-Archive: <https://lists.freedesktop.org/archives/dri-devel>
+List-Post: <mailto:dri-devel@lists.freedesktop.org>
+List-Help: <mailto:dri-devel-request@lists.freedesktop.org?subject=help>
+List-Subscribe: <https://lists.freedesktop.org/mailman/listinfo/dri-devel>,
+ <mailto:dri-devel-request@lists.freedesktop.org?subject=subscribe>
+Sender: "dri-devel" <dri-devel-bounces@lists.freedesktop.org>
+X-Spam-Status: No, score=-15.9 required=3.0 tests=BAYES_00,DKIM_SIGNED,
+	DKIM_VALID,DKIM_VALID_AU,FREEMAIL_FORGED_FROMDOMAIN,FREEMAIL_FROM,
+	HEADER_FROM_DIFFERENT_DOMAINS,INCLUDES_CR_TRAILER,INCLUDES_PATCH,
+	MAILING_LIST_MULTI,SPF_HELO_NONE,SPF_PASS,USER_AGENT_GIT
+	autolearn=unavailable autolearn_force=no version=4.0.1
+X-Spam-Checker-Version: SpamAssassin 4.0.1 (2024-03-26) on
+	aws-us-west-2-korg-listserv-alma10-1
+
+With CONFIG_DEBUG_KERNEL_DC, dm_early_init() creates the s3_debug file,
+but nothing removes it. It stays after a failed probe and after the
+driver is unbound, and a write to it then uses driver data that is gone.
+
+Create it as a device-managed attribute group.
+
+Fixes: 4562236b3bc0 ("drm/amd/dc: Add dc display driver (v2)")
+Signed-off-by: Yuho Choi <oss.patchbox@gmail.com>
+---
+ .../gpu/drm/amd/display/amdgpu_dm/amdgpu_dm.c    | 16 ++++++++++++----
+ 1 file changed, 12 insertions(+), 4 deletions(-)
+
+diff --git a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm.c b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm.c
+index 67bbf95a8c7a..61bd96c7e30c 100644
+--- a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm.c
++++ b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm.c
+@@ -2779,7 +2779,16 @@ static ssize_t s3_debug_store(struct device *device,
+ 	return ret == 0 ? count : 0;
+ }
+ 
+-DEVICE_ATTR_WO(s3_debug);
++static DEVICE_ATTR_WO(s3_debug);
++
++static struct attribute *s3_debug_attrs[] = {
++	&dev_attr_s3_debug.attr,
++	NULL
++};
++
++static const struct attribute_group s3_debug_group = {
++	.attrs = s3_debug_attrs,
++};
+ 
+ #endif
+ 
+@@ -2925,9 +2934,8 @@ STATIC_IFN_KUNIT int dm_early_init(struct amdgpu_ip_block *ip_block)
+ 	 * amdgpu_device_init()
+ 	 */
+ #if defined(CONFIG_DEBUG_KERNEL_DC)
+-	device_create_file(
+-		adev_to_drm(adev)->dev,
+-		&dev_attr_s3_debug);
++	if (devm_device_add_group(adev_to_drm(adev)->dev, &s3_debug_group))
++		drm_warn(adev_to_drm(adev), "failed to create the s3_debug file\n");
+ #endif
+ 	adev->dc_enabled = true;
+ 

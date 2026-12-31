@@ -15,6 +15,8 @@ Patches live under a per-kernel-version directory matching the upstream layout:
   arch-patches-sep/            Arch Linux patches
   bore-patches/                BORE scheduler
   bore-v2-patches/             BORE 7.0.1 (testing channel)
+  bore-v3-patches/             BORE 7.0.6 (stable) for 7.3.10
+  bore-v4-patches/             BORE 7.1.0r2 (testing channel) for 7.3.10
   lru-marie-patches/           LRU-MARIE
   lru-marie-v2-patches/        LRU-MARIE 1.0.0-rc1
   lru-cast-patches/            CAST (self-tuning LRFU, Marie successor)
@@ -24,13 +26,21 @@ Patches live under a per-kernel-version directory matching the upstream layout:
   poc-selector-patches/        POC scheduler selector
   poc-selector-v2-patches/     POC selector v3.0.1 (testing channel)
   poc-selector-v3-patches/     POC selector v3.0.2
+  poc-selector-v4-patches/     POC selector v3.0.2 for 7.3.10
+  poc-selector-v5-patches/     POC selector v3.1.0 (testing channel) for 7.3.10
   prjc-v3-patches/             CachyOS PRJC for 7.3.7
   io_uring-patches/            io_uring fixes
   io_uring-v4-patches/         io_uring fixes, EPOLL_CTL fixed-file support
   io_uring-v5-patches/         io_uring fixes, selected 7.4-rc5 backports
+  io_uring-v6-patches/         io_uring fixes for 7.3.10
+  io_uring-v7-patches/         io_uring fixes for 7.3.11 (MSG_WAITALL MSG_PEEK/MSG_TRUNC, sqpoll 32-bit)
+  io_uring-patches-v7-sep/     same, separate files
   xhci-patches/                xhci fixes
   xhci-v3-patches/             xhci fixes, sideband updates
   xhci-v4-patches/             xhci fixes, sideband series v8
+  xhci-v5-patches/             xhci fixes, sideband series v8 + num_active_eps + DbC guard
+  amdgpu-patches/              amdgpu fixes (merged)
+  amdgpu-v2-patches/           amdgpu fixes + sysfs cleanup on init errors
   amd-pstate-patches/
   cachyos-fixes-patches-v2-sep/
   bbr3-cachyos-patches/

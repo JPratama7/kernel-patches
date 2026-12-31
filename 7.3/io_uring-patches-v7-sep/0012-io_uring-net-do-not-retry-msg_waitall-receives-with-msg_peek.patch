@@ -1,0 +1,188 @@
+From patchwork Wed Dec 30 06:48:24 2026
+Content-Type: text/plain; charset="utf-8"
+MIME-Version: 1.0
+Content-Transfer-Encoding: 7bit
+X-Patchwork-Submitter: David Zhuang <i@dz.ax>
+X-Patchwork-Id: 15135128
+Authentication-Results: smtp.subspace.kernel.org;
+ arc=pass header.oldest-pass=0 smtp.remote-ip=100.103.45.18
+ARC-Seal: i=2; d=subspace.kernel.org; s=arc20261015; a=rsa-sha256; cv=pass;
+	t=1798613308;
+	b=SHj0/3BW2NbMT7IoMYN7IUjS+idoVaI91PTCTkye7MWk4Vl51Be05ugL/6m67SciRcKj
+	 IRUR0k9jBUE7+hce/AWteTTDHnTm4IWwk5HZeVdIa5LWDngUJRpoTpGkB+VvubrMJ08B9
+	 lvC2D4CSvHDAKYLohdVV2+JcGBxZWNeFkrn/QcBFrebrnBS4Stj88PV4Xim3tcZBPY7fh
+	 rU/PpUWCy4ATxFUM8IoElwiNnvmLtVm+1oz4PfUoB+gzGx9XoswBK8GKt9b6XCLncJE7h
+	 WESKSdmw6iZ0eF3BSF4cJtD1ScFD42+zGcZ/Zz3kuyFprP87Db+InZNCIM+pnFXM+Fw==
+ARC-Message-Signature: i=2; d=subspace.kernel.org; s=arc20261015;
+	a=rsa-sha256; c=relaxed/relaxed; t=1798613308;
+	h=Received:DKIM-Signature:Received:From:Date:Subject:MIME-Version:
+	 Content-Type:Message-Id:References:In-Reply-To:To:Cc:X-Mailer:
+	 X-Developer-Signature:X-Developer-Key:X-Endpoint-Received:
+	 X-Original-From:Reply-To:Content-Transfer-Encoding;
+	bh=6aOMrpsQMDM4vwBaJzxzEadt/iuR+vhqEzt3FoJY7rM=;
+	b=LO0y9uzQSPcSD+vIe+L+xw23d98ajhYL24aRXUdFS/3KCdDF9Nddkg1jELL6Cb0Q3lnI
+	 ql4F+CWRX/TTXOzG08vO6iZzBvLfqKu+sHsdlH8acNz4BqrzAUpecRonZAlRaz/G/9JfI
+	 XogkW6JvcD+HTheGBwryN0ALYbXxJETv1nKCJinnIJ2kPml/YWvco5k0yEcPSjJJ4e0+x
+	 GDj6W7A/ANS9BXeeR3hxj9vw/26BmDnHeiDF7SP3hRLNZhLSzVyU99DfWzewO2aXKZ8oa
+	 +1O1tXBpsiXrNrpztwgoMlyADouW/mj91c9aFlGgL9RER/LOndS5oBvoMdejj7QKrMA==
+ARC-Authentication-Results: i=2; smtp.subspace.kernel.org;
+	dkim=pass header.d=kernel.org header.i=@kernel.org header.a=rsa-sha256
+ header.s=k20260515 header.b=Qu9sTS+b;
+	arc=pass header.oldest-pass=0 smtp.remote-ip=100.103.45.18
+Received: from smtp.kernel.org (quasi.space.kernel.org [100.103.45.18])
+	(using TLSv1.3 with cipher TLS_AES_256_GCM_SHA384 (256/256 bits)
+	 key-exchange X25519 server-signature ECDSA (prime256v1))
+	(No client certificate requested)
+	by smtp.subspace.kernel.org (Postfix) with ESMTPS id 1CD63606A335;
+	Wed, 30 Dec 2026 06:48:28 +0000 (UTC)
+Authentication-Results: smtp.subspace.kernel.org;
+	dkim=pass (2048-bit key) header.d=kernel.org header.i=@kernel.org
+ header.a=rsa-sha256 header.s=k20260515 header.b=Qu9sTS+b
+Authentication-Results: smtp.kernel.org; arc=none smtp.remote-ip=100.80.115.77
+ARC-Seal: i=1; d=kernel.org; s=arc20260519; a=rsa-sha256; cv=none;
+	t=1798613307;
+	b=GFrmXZvLhWU/3OL4rgSK0D4zr+1S9X8hXPS/q6aQor558fX/1Spu7g5XvKbwmSNyhNmF
+	 T1tsfNxO6caxl7IDZI70oUuEZOfn02cVhzawsUX4QHmPx4buW5Fxa5SH4MwIXW6ZAW8/K
+	 CDVytkVZbGbaUJHwCGWDGI3ey0Da/ltlBToxTEOg0P/qbzJkPhNy1eu6O/LBRyOGr0wR6
+	 /0jOcjCx892kTIWZ0sw/11lLOleuJJStfz0U4x0tAr42w9kACdbC1/o2U2eQVXqNZgqGt
+	 x6FzBCm0b7qLxNmZ0KeffzOPo6TPOvpTjFAIIZct3HoMAoSnzNzDmre0os3pmKL4H5g==
+ARC-Message-Signature: i=1; d=kernel.org; s=arc20260519; a=rsa-sha256;
+	c=relaxed/relaxed; t=1798613307;
+	h=DKIM-Signature:Received:From:Date:Subject:MIME-Version:Content-Type:
+	 Message-Id:References:In-Reply-To:To:Cc:X-Mailer:
+	 X-Developer-Signature:X-Developer-Key:X-Endpoint-Received:
+	 X-Original-From:Reply-To:Content-Transfer-Encoding;
+	bh=6aOMrpsQMDM4vwBaJzxzEadt/iuR+vhqEzt3FoJY7rM=;
+	b=L48kIwYQrExv3zpkzYMwJ6124RsY4h+4LjvD37ak3husS4HmeZ5YZYBjF8iuWRjou+j5
+	 s31lRLgKGb7y2W28Gw695JyWFSANVtlqssDL+qYLcniw9LuSjlU/gM3mJTUuDhLn65WWo
+	 6UcvKVav6UjnRyFOyN0hJm0eKfILZHScQ8s63SeEKcB7ILslzD8isSLecXnhioeXJ6zpx
+	 rukYHxvk0nsgtwVc1yXiD8CbRuvVMtmRo2tonYSX2FXP0GY9U7GobgBtaISIIG1tQe4Lj
+	 iPyU9h/3mkpV1b4Bf6bWp4hbtzYUk+yoBWztq5j5jKWLkfyyXzWPQgs6sarsjM7+rug==
+ARC-Authentication-Results: i=1; smtp.kernel.org;
+	arc=none smtp.remote-ip=100.80.115.77
+Received: from lkml.kernel.org (nexus.subspace.kernel.org [100.80.115.77])
+	(using TLSv1.3 with cipher TLS_AES_256_GCM_SHA384 (256/256 bits)
+	 key-exchange X25519 server-signature ECDSA (prime256v1) server-digest
+ SHA256)
+	(No client certificate requested)
+	by smtp.kernel.org (Postfix) with ESMTPS id 60ED41F000DA;
+	Wed, 30 Dec 2026 06:48:27 +0000 (UTC)
+DKIM-Signature: v=1; a=rsa-sha256; c=relaxed/relaxed; d=kernel.org;
+	s=k20260515; t=1798613307;
+	bh=6aOMrpsQMDM4vwBaJzxzEadt/iuR+vhqEzt3FoJY7rM=;
+	h=From:Date:Subject:References:In-Reply-To:To:Cc:Reply-To;
+	b=Qu9sTS+bEWSSQh4n1NrPZzGRVVqS0JPezE+aTro/cD8FzJYtKOSXcoYNeF8kykwsq
+	 OK/gxcJb+2J8vpuRQ7QLlw4wNZ+LLoTdSa83bfZ/9OjLJy1RcPZV66ZNCWVU+DtUXM
+	 7HljULkCDihqntiSmVVzUCTaWDMRaFApPyQL8/oJ3Yrvcqlc6euO2VoGOuN7aVLwYR
+	 3zJg7PMI8MiQnxBlOvr2uCNehUzf4JQx0RcmiqG3RI4vwXFuZL/o9TQXxmu3Rf0uaS
+	 quuf1Ua30NFqTJrD4Y2i9P9EzRHZeTQlNzDjdZ+WDuDPeh/K5ky/S4wSp07Zw2BdYP
+	 dw9UuzYLFCV+g==
+Received: from nexus.subspace.kernel.org (localhost [IPv6:::1])
+	by lkml.kernel.org (Postfix) with ESMTP id E327058A04;
+	Wed, 30 Dec 2026 06:48:26 +0000 (UTC)
+Date: Tue, 29 Dec 2026 23:48:24 -0700
+Subject: [PATCH v2 1/2] io_uring/net: don't retry MSG_WAITALL receives with
+ MSG_PEEK
+X-Mailing-List: io-uring@vger.kernel.org
+List-Id: <io-uring.vger.kernel.org>
+List-Post: <mailto:io-uring@vger.kernel.org>
+List-Help: <mailto:io-uring+help@vger.kernel.org>
+List-Subscribe: <mailto:io-uring+subscribe@vger.kernel.org>
+List-Unsubscribe: <mailto:io-uring+unsubscribe@vger.kernel.org>
+List-Owner: <mailto:io-uring+owner@vger.kernel.org>
+Precedence: list
+MIME-Version: 1.0
+Message-Id: <20261229-iouring-waitall-v2-1-5f6509f55e4f@dz.ax>
+References: <20261229-iouring-waitall-v2-0-5f6509f55e4f@dz.ax>
+In-Reply-To: <20261229-iouring-waitall-v2-0-5f6509f55e4f@dz.ax>
+To: Jens Axboe <axboe@kernel.dk>
+Cc: io-uring@vger.kernel.org, stable@vger.kernel.org,
+ David Zhuang <i@dz.ax>
+X-Mailer: b4 0.16.0
+X-Developer-Signature: v=1; a=ed25519-sha256; t=1798613306; l=3204;
+ i=i@dz.ax; s=20261229; h=from:subject:message-id;
+ bh=ZEIXgCOPoWpkSkIGv9vXQ/PqErvV/QnoBrNmUIY2Clk=;
+ b=U3DqlAnrs5mP+6Tw25U/btT/bKgBSAU6ISE1bafWF0IVH5I8FMGblp+K//eG5Gk2qKwkKodMq
+ QWwtj83ZnOHC8uq4POatI6vdHVmYtRruUTfrxKJXEOL/uXaVfeWjE4v
+X-Developer-Key: i=i@dz.ax; a=ed25519;
+ pk=TtanTREq5cWOG+6e8sZXtulzH2BkVckrxTxQ7i9Wna4=
+X-Endpoint-Received: by B4 Relay for i@dz.ax/20261229 with auth_id=2033
+X-Original-From: David Zhuang <i@dz.ax>
+Reply-To: i@dz.ax
+From: David Zhuang <i@dz.ax>
+
+From: David Zhuang <i@dz.ax>
+
+If a MSG_WAITALL receive on a stream socket comes up short, io_recv() and
+io_recvmsg() retry it to get the rest. With MSG_PEEK the data is still
+queued, so the retry copies the same bytes again, right after the first
+copy. The request then completes with data that was never sent.
+
+With "AAAA" queued, "BBBB" sent 50 ms later and an 8 byte buffer:
+
+  recv(2), TCP          8  AAAABBBB
+  recv(2), AF_UNIX      4  AAAA
+  IORING_OP_RECV        8  AAAAAAAA  (both)
+
+If MSG_TRUNC is set as well, TCP copies nothing and doesn't advance the
+iterator, so the retries keep adding up. An 8 byte receive returned 520.
+
+Don't retry if MSG_PEEK is set. The request now returns what was queued.
+recv(2) does the same on AF_UNIX, but on TCP it waits for the full length.
+A short peek that would have been retried now fails an IOSQE_IO_LINK
+chain. IORING_OP_RECVMSG with control space already skips the retry, and
+can complete short with its link intact. That doesn't change.
+
+This includes sockets with SO_PEEK_OFF set, where each peek continues
+where the last one ended. TCP and AF_UNIX return the right data there
+even with the retry. But the peeked data keeps the socket readable, so an
+inline receive could use up all its poll retries in a loop before it
+blocked in io-wq. With IOSQE_ASYNC it could collect the full length
+without that loop. Both can now return short, with the offset after the
+bytes that were peeked. Also, an offset that is set need not be used:
+MSG_OOB on TCP, kTLS and sockets on a BPF sockmap ingress path ignore it,
+and there the retry repeats the data.
+
+AF_ALG keeps the retry. It ignores MSG_PEEK and doesn't leave the data it
+returned queued. A cipher whose input arrives in parts needs the retry to
+return the full length.
+
+The problem was found with the help of AI coding assistants (Claude Code
+among them), which also wrote the reproducer, this patch and the
+changelog, and tested it.
+
+Fixes: 7ba89d2af17a ("io_uring: ensure recv and recvmsg handle MSG_WAITALL correctly")
+Cc: stable@vger.kernel.org
+Signed-off-by: David Zhuang <i@dz.ax>
+---
+ io_uring/net.c | 12 ++++++++++--
+ 1 file changed, 10 insertions(+), 2 deletions(-)
+
+diff --git a/io_uring/net.c b/io_uring/net.c
+index 5753d2727..6bd2447b3 100644
+--- a/io_uring/net.c
++++ b/io_uring/net.c
+@@ -162,13 +162,21 @@ static bool io_net_retry(struct socket *sock, int flags)
+ /*
+  * A short SOCK_SEQPACKET receive is a whole record. Retrying it would append
+  * the next record. AF_ALG is SOCK_SEQPACKET without records and relies on
+- * the retry, so leave it as it was.
++ * the retry, so leave it as it was. This includes MSG_PEEK, which AF_ALG
++ * ignores.
++ *
++ * Elsewhere a peek leaves the data queued, and a retry could return the same
++ * data again.
+  */
+ static bool io_net_recv_retry(struct socket *sock, int flags)
+ {
+ 	if (!(flags & MSG_WAITALL))
+ 		return false;
+-	return sock->type == SOCK_STREAM || sock->sk->sk_family == AF_ALG;
++	if (sock->sk->sk_family == AF_ALG)
++		return true;
++	if (flags & MSG_PEEK)
++		return false;
++	return sock->type == SOCK_STREAM;
+ }
+ 
+ static void io_netmsg_iovec_free(struct io_async_msghdr *kmsg)

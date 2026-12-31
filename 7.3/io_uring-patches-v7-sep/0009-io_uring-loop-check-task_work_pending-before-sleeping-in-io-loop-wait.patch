@@ -1,0 +1,137 @@
+From patchwork Sat Dec 19 03:48:03 2026
+Content-Type: text/plain; charset="utf-8"
+MIME-Version: 1.0
+Content-Transfer-Encoding: 7bit
+X-Patchwork-Submitter: Yun Wang <arsenova@a7snv.com>
+X-Patchwork-Id: 15110760
+Authentication-Results: smtp.subspace.kernel.org;
+ arc=none smtp.remote-ip=109.224.244.120
+ARC-Seal: i=1; d=subspace.kernel.org; s=arc20261015; a=rsa-sha256; cv=none;
+	t=1797652091;
+	b=t7GpbZbn1P1yt8opgWNIstb7jghpCWJjIMf+2TvbgMg93+HHsm+e3m8y+jA6xmmv3by5
+	 21/PQ19pE43yw5gVRkQLEIGL04C0VOEVLMU93zBndMdFQ7ZQhWiyyrMSLo14Hs9kSWy/J
+	 kTFILqzkj1ELXVIgK/vrvSfc1lxOgjB1lzaPWCyo8E+D0au0ktHDlURLf+x/RqMPT9ePs
+	 SZ/Yx5R2O5gXtvG9qhS7UPmmmtTIqKNmzXyUL9tnRdegSpQGBghfeAuTnTYKUKyHb9GOv
+	 2rg13p6w8lp+4HFCaVwqgPiUM6tJtnhr+urA71FoWaZfz6Dm06ypVJgJ2l4NLNs6aMA==
+ARC-Message-Signature: i=1; d=subspace.kernel.org; s=arc20261015;
+	a=rsa-sha256; c=relaxed/relaxed; t=1797652091;
+	h=DMARC-Filter:DKIM-Signature:Date:To:From:Cc:Subject:Message-ID:
+	 In-Reply-To:References:Feedback-ID:X-Pm-Message-ID:MIME-Version:
+	 Content-Type:Content-Transfer-Encoding;
+	bh=zVHxBL3Ld+U6FMfxPXpikw67lh6TjXg5k7Nl3DvC7KQ=;
+	b=V3YtnxzecFy2iz58UVMPerg46xUvG/GHhZ72nRFqcI1XQ7B3wqI6vY30nc3EUG9/pUHb
+	 27XiJZTgEuXBtwIl4SSCO1Elyk17L48lVh3uQvscvahNVgS8iC9uo+QzrjEwKKjc9NEl2
+	 qaV9i74AhbXsFn+MEpYZo7N4KGDQqY5bSxd8NaHjTEV7GGMfsLltOdupyX9Pb+ulhX0+r
+	 hx5kCrorbX1nFaH5Nup14rBhSnH+V7airCEr0+m+L0FZE5gKZBaYosmecueTi8BJFgKCR
+	 HTJJf7Vki1INxm8YXkgQbiNVV7+T4AZk6GMGK3fvNf5yUvidKSA2CJL7UXoVQwW1/PQ==
+ARC-Authentication-Results: i=1; smtp.subspace.kernel.org;
+	dmarc=pass header.from=a7snv.com;
+	spf=pass smtp.mailfrom=a7snv.com;
+	dkim=pass header.d=a7snv.com header.i=@a7snv.com header.a=rsa-sha256
+ header.s=protonmail header.b=P+z+qSx5;
+	arc=none smtp.remote-ip=109.224.244.120
+Received: from mail-244120.protonmail.ch (mail-244120.protonmail.ch
+ [109.224.244.120])
+	(using TLSv1.3 with cipher TLS_AES_256_GCM_SHA384 (256/256 bits)
+	 key-exchange X25519 server-signature ECDSA (prime256v1) server-digest
+ SHA256)
+	(No client certificate requested)
+	by smtp.subspace.kernel.org (Postfix) with ESMTPS id 4B6A2606A686
+	for <io-uring@vger.kernel.org>; Sat, 19 Dec 2026 03:48:10 +0000 (UTC)
+DMARC-Filter: OpenDMARC Filter v1.4.2 smtp.subspace.kernel.org 4B6A2606A686
+Authentication-Results: smtp.subspace.kernel.org;
+ dmarc=pass (p=quarantine dis=none) header.from=a7snv.com
+Authentication-Results: smtp.subspace.kernel.org;
+ spf=pass smtp.mailfrom=a7snv.com
+Authentication-Results: smtp.subspace.kernel.org;
+	dkim=pass (2048-bit key,
+ unprotected) header.d=a7snv.com header.i=@a7snv.com header.a=rsa-sha256
+ header.s=protonmail header.b=P+z+qSx5
+DKIM-Signature: v=1; a=rsa-sha256; c=relaxed/relaxed; d=a7snv.com;
+	s=protonmail; t=1797652087; x=1797911287;
+	bh=zVHxBL3Ld+U6FMfxPXpikw67lh6TjXg5k7Nl3DvC7KQ=;
+	h=Date:To:From:Cc:Subject:Message-ID:In-Reply-To:References:
+	 Feedback-ID:From:To:Cc:Date:Subject:Reply-To:Feedback-ID:
+	 Message-ID:BIMI-Selector;
+	b=P+z+qSx5R5pUFExU6tvKTKgpEMO3xcKjPOSJUqKmle5fm88aGXfmO5zpZqyy4yF1R
+	 nXScg1X376CsdDh2+9kafX1N8EzLAfzzkTyS9SHjydFgybd6atJXrEiWi6pRFuUbZ/
+	 eio+ER13UZdFfpYFrNa1wD0sdiyrDIIH4hlJqly6KRpPuidTGyGnk3IpTP7/LFXbGN
+	 2tyOKfke8utaz4ZAcRyHuR8SjEyFTY8QJqvm/0IAjGZTDjftNf1IMQ+ANadAn1TRxq
+	 KpYSj5e9BZaY3OFDUSbuyDgZpjuHTyNP9+s3D1y9xbdn+yvRpNB90Ce5WAwecz8MCp
+	 /nHiRB5DzIrSg==
+Date: Sat, 19 Dec 2026 03:48:03 +0000
+To: Jens Axboe <axboe@kernel.dk>, Pavel Begunkov <asml.silence@gmail.com>,
+ Alexei Starovoitov <ast@kernel.org>, Daniel Borkmann <daniel@iogearbox.net>,
+ Andrii Nakryiko <andrii@kernel.org>, Eduard Zingerman <eddyz87@gmail.com>,
+ Kumar Kartikeya Dwivedi <memxor@gmail.com>
+From: Yun Wang <arsenova@a7snv.com>
+Cc: Martin KaFai Lau <martin.lau@linux.dev>, Song Liu <song@kernel.org>,
+ Yonghong Song <yonghong.song@linux.dev>, Jiri Olsa <jolsa@kernel.org>,
+ Emil Tsalapatis <emil@etsalapatis.com>,
+ Ihor Solodrai <ihor.solodrai@linux.dev>,
+ John Fastabend <john.fastabend@gmail.com>, io-uring@vger.kernel.org,
+ bpf@vger.kernel.org, linux-kernel@vger.kernel.org
+Subject: [PATCH 1/3] io_uring/loop: check task_work_pending() before sleeping
+ in io_loop_wait()
+Message-ID: <20261219034738.2729132-2-arsenova@a7snv.com>
+In-Reply-To: <20261219034738.2729132-1-arsenova@a7snv.com>
+References: <20261219034738.2729132-1-arsenova@a7snv.com>
+Feedback-ID: 235448903:user:proton
+X-Pm-Message-ID: b369e3fc97a6f56118e986c09d178c9b257397ff
+X-Mailing-List: io-uring@vger.kernel.org
+List-Id: <io-uring.vger.kernel.org>
+List-Post: <mailto:io-uring@vger.kernel.org>
+List-Help: <mailto:io-uring+help@vger.kernel.org>
+List-Subscribe: <mailto:io-uring+subscribe@vger.kernel.org>
+List-Unsubscribe: <mailto:io-uring+unsubscribe@vger.kernel.org>
+List-Owner: <mailto:io-uring+owner@vger.kernel.org>
+Precedence: list
+MIME-Version: 1.0
+
+Unlike io_cqring_wait_schedule(), io_loop_wait() does not check
+task_work_pending(current) before entering TASK_INTERRUPTIBLE sleep,
+even though __io_run_loop() only runs pending task_work after
+io_loop_wait() returns.
+
+Requests submitted by loop_step() can queue TWA_RESUME task_work on
+current (for example, ____fput from IORING_OP_CLOSE, fixed-file
+teardown, or deferred fput() on io_uring files). Because TWA_RESUME
+only sets TIF_NOTIFY_RESUME, which doesn't interrupt a
+TASK_INTERRUPTIBLE sleep, schedule() blocks with the work still
+pending. If the awaited completion depends on that deferred work (such
+as a pipe write-end close delivering EOF to a reader), io_loop_wait()
+sleeps until a signal or an unrelated wakeup arrives.
+
+This was pointed out by an LLM while testing a change that defers the
+release of bpf_link files to task_work.
+
+Return early from io_loop_wait() when task_work_pending(current) is set
+so __io_run_loop() runs the pending task_work before sleeping. While at
+it, move the misplaced closing parenthesis of unlikely() to cover the
+full condition (non-functional branch-hint cleanup).
+
+Fixes: 033af2b3eb19 ("io_uring: introduce callback driven main loop")
+Cc: stable@vger.kernel.org
+Assisted-by: DeepSeek:deepseek-v4.1-flash-1214
+Signed-off-by: Yun Wang <arsenova@a7snv.com>
+---
+ io_uring/loop.c | 5 +++--
+ 1 file changed, 3 insertions(+), 2 deletions(-)
+
+diff --git a/io_uring/loop.c b/io_uring/loop.c
+index 2340459164a1..c1a4cebda7cf 100644
+--- a/io_uring/loop.c
++++ b/io_uring/loop.c
+@@ -22,8 +22,9 @@ static void io_loop_wait(struct io_ring_ctx *ctx, struct iou_loop_params *lp,
+ 	io_cq_wait_arm(ctx, nr_wait);
+ 
+ 	if (unlikely(io_local_work_pending(ctx) ||
+-		     io_loop_nr_cqes(ctx, lp) <= 0) ||
+-		     READ_ONCE(ctx->check_cq)) {
++		     io_loop_nr_cqes(ctx, lp) <= 0 ||
++		     READ_ONCE(ctx->check_cq) ||
++		     task_work_pending(current))) {
+ 		io_loop_wait_finish(ctx);
+ 		return;
+ 	}
+
